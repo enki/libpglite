@@ -140,6 +140,36 @@ class PrepareNativePgliteLinkTests(unittest.TestCase):
         self.assertIn("__longjmp_chk", text)
         self.assertIn("siglongjmp", text)
 
+    def test_server_support_archives_are_rebuilt_with_pglite_pic_flags(self):
+        text = SCRIPT.read_text()
+        postgres_build = text.index('make -C "$postgres_build_dir/src/backend" postgres \\')
+        rebuild_call = text.index("rebuild_server_support_archives_with_pglite_copt", postgres_build)
+        archive_check = text.index('for archive in "$backend_archive" "$timezone_archive" "$common_archive" "$port_archive"; do')
+        self.assertIn("rebuild_server_support_archives_with_pglite_copt()", text)
+        self.assertIn(
+            'make -C "$postgres_build_dir/src/common" -B libpgcommon.a libpgcommon_shlib.a \\',
+            text,
+        )
+        self.assertIn(
+            'make -C "$postgres_build_dir/src/port" -B libpgport.a libpgport_shlib.a \\',
+            text,
+        )
+        self.assertIn(
+            'rm -f "$postgres_build_dir/src/common"/libpgcommon_srv.a "$postgres_build_dir/src/common"/*_srv.o',
+            text,
+        )
+        self.assertIn(
+            'rm -f "$postgres_build_dir/src/port"/libpgport_srv.a "$postgres_build_dir/src/port"/*_srv.o',
+            text,
+        )
+        self.assertIn('make -C "$postgres_build_dir/src/common" libpgcommon_srv.a \\', text)
+        self.assertIn('make -C "$postgres_build_dir/src/port" libpgport_srv.a \\', text)
+        self.assertNotIn("-B libpgcommon_srv.a", text)
+        self.assertNotIn("-B libpgport_srv.a", text)
+        self.assertIn('COPT="$pglite_copt" \\', text)
+        self.assertLess(postgres_build, rebuild_call)
+        self.assertLess(rebuild_call, archive_check)
+
     def test_native_longjmp_patch_uses_buffer_identity_not_jmpbuf_bytes(self):
         text = PATCH.read_text()
         self.assertIn("(void *) env == (void *) postgresmain_sigjmp_buf", text)

@@ -304,6 +304,7 @@ build_openssl() {
     CFLAGS="$common_cflags" CXXFLAGS="$common_cxxflags" ./Configure \
       no-asm no-tests no-threads no-shared no-module \
       --prefix="$prefix" \
+      --libdir=lib \
       "$target"
     make -j"$jobs"
     make install_sw install_ssldirs
