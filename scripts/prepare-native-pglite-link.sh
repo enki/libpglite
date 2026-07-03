@@ -542,6 +542,25 @@ assert_backend_uses_pglite_socket_shims() {
   rm -f "$undefined_symbols" "$unexpected_symbols" "$undefined_with_objects"
 }
 
+rebuild_server_support_archives_with_pglite_copt() {
+  # Do not use `make -B libpg*_srv.a COPT=...`: those server targets depend on
+  # frontend object siblings, and `-B` would rebuild initdb/libpq inputs with
+  # PGlite symbol shims. Rebuild frontend archives cleanly first, then force only
+  # the server object/archive outputs through the PGlite native flags.
+  make -C "$postgres_build_dir/src/common" -B libpgcommon.a libpgcommon_shlib.a \
+    -j"$make_jobs"
+  make -C "$postgres_build_dir/src/port" -B libpgport.a libpgport_shlib.a \
+    -j"$make_jobs"
+  rm -f "$postgres_build_dir/src/common"/libpgcommon_srv.a "$postgres_build_dir/src/common"/*_srv.o
+  rm -f "$postgres_build_dir/src/port"/libpgport_srv.a "$postgres_build_dir/src/port"/*_srv.o
+  make -C "$postgres_build_dir/src/common" libpgcommon_srv.a \
+    COPT="$pglite_copt" \
+    -j"$make_jobs"
+  make -C "$postgres_build_dir/src/port" libpgport_srv.a \
+    COPT="$pglite_copt" \
+    -j"$make_jobs"
+}
+
 if [[ "$build_postgres" == "1" ]]; then
   require pkg-config
   native_dependency_provider="host-pkg-config"
@@ -664,6 +683,7 @@ native_extension_be_dlllibs=$native_extension_be_dlllibs"
     COPT="$pglite_copt" \
     LDFLAGS_EX="$pglitec_object $native_exit_object" \
     -j"$make_jobs"
+  rebuild_server_support_archives_with_pglite_copt
 
   backend_objects=()
   while IFS= read -r object; do

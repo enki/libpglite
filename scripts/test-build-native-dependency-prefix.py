@@ -21,6 +21,12 @@ class BuildNativeDependencyPrefixTests(unittest.TestCase):
         self.assertIn("/opt/homebrew/share/automake-*/\"$script\"", text)
         self.assertIn("refresh_config_scripts \"$src\"", text)
 
+    def test_openssl_static_libraries_install_under_lib_on_multilib_linux(self):
+        text = SCRIPT.read_text()
+        self.assertIn("--prefix=\"$prefix\" \\", text)
+        self.assertIn("--libdir=lib \\", text)
+        self.assertLess(text.index("--prefix=\"$prefix\" \\"), text.index("--libdir=lib \\"))
+
 
 if __name__ == "__main__":
     unittest.main()
