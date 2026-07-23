@@ -44,6 +44,7 @@ struct Supervisor {
     worker_pidfd: OwnedFd,
     last_correlation: u64,
     terminal: bool,
+    host_lost: bool,
 }
 
 pub fn run_from_inherited_control() -> io::Result<()> {
@@ -93,6 +94,7 @@ pub fn run_from_inherited_control() -> io::Result<()> {
         worker_pidfd,
         last_correlation: packet.frame.correlation,
         terminal: false,
+        host_lost: false,
     };
     supervisor.journal.record(
         supervisor.generation,
@@ -137,7 +139,11 @@ impl Supervisor {
         while !self.terminal {
             let mut pollfds = [
                 libc::pollfd {
-                    fd: self.host_pidfd.as_raw_fd(),
+                    fd: if self.host_lost {
+                        -1
+                    } else {
+                        self.host_pidfd.as_raw_fd()
+                    },
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -159,13 +165,8 @@ impl Supervisor {
             ];
             cvt(unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) })?;
             if ready(&pollfds[0]) {
-                self.contain_and_persist(
-                    self.last_correlation,
-                    TerminalDisposition::Quarantined,
-                    FAULT_SUPERVISOR,
-                    SUPERVISOR_OWNER_LOST,
-                )?;
-                self.terminal = true;
+                self.domain.contain()?;
+                self.host_lost = true;
                 continue;
             }
             if ready(&pollfds[1]) {
@@ -357,6 +358,36 @@ impl Supervisor {
                     0,
                 )?;
                 self.finish_terminal(request)
+            }
+            OP_SHUTDOWN => {
+                if !rights.is_empty()
+                    || request.body_len != 0
+                    || (!self.host_lost && !pidfd_ready(self.host_pidfd.as_raw_fd())?)
+                {
+                    return send_packet(
+                        self.control.as_raw_fd(),
+                        Frame::refused(request, FAULT_TRANSPORT, TRANSPORT_BAD_FLAGS),
+                        &[],
+                    );
+                }
+                self.host_lost = true;
+                self.journal.record(
+                    self.generation,
+                    request.correlation,
+                    request.operation,
+                    JournalPhase::Selected,
+                    0,
+                )?;
+                self.contain_and_persist(
+                    request.correlation,
+                    TerminalDisposition::Quarantined,
+                    FAULT_SUPERVISOR,
+                    SUPERVISOR_CHANNEL_TERMINAL,
+                )?;
+                let response = Frame::indeterminate(request, SUPERVISOR_CHANNEL_TERMINAL);
+                send_packet(self.control.as_raw_fd(), response, &[])?;
+                self.terminal = true;
+                Ok(())
             }
             _ => send_packet(
                 self.control.as_raw_fd(),

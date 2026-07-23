@@ -413,7 +413,7 @@ impl NativeSessionBroker {
             .unwrap_or(0)
             .saturating_add(5_000_000_000);
         let _ = owned.domain.wait_live_empty(deadline);
-        let _ = reap_adopted_children(deadline);
+        let _ = reap_adopted_children(&owned.domain, owned.supervisor_pidfd.as_raw_fd(), deadline);
         let _ = persist_terminal(
             owned.storage.as_raw_fd(),
             generation,
@@ -435,28 +435,48 @@ impl NativeSessionBroker {
     fn settle_all_after_host_loss(&mut self) {
         let generations: Vec<u64> = self.generations.keys().copied().collect();
         for generation in generations {
-            if let Some(owned) = self.generations.get_mut(&generation) {
-                let correlation = owned.last_correlation;
-                let _ = owned.journal.record(
-                    generation,
-                    correlation,
-                    OP_CANCEL,
-                    JournalPhase::Containing,
-                    SUPERVISOR_OWNER_LOST as u64,
-                );
-                let _ = owned.domain.contain();
+            let outcome = (|| -> Option<ReceivedPacket> {
+                let owned = self.generations.get_mut(&generation)?;
+                let correlation = owned
+                    .last_correlation
+                    .checked_add(1)
+                    .filter(|correlation| *correlation != 0)?;
                 let deadline = monotonic_now_ns()
                     .unwrap_or(0)
                     .saturating_add(5_000_000_000);
-                let _ = owned.domain.wait_live_empty(deadline);
-                let _ = persist_terminal(
-                    owned.storage.as_raw_fd(),
-                    generation,
-                    correlation,
-                    TerminalDisposition::Quarantined,
-                    FAULT_SUPERVISOR,
-                    SUPERVISOR_OWNER_LOST,
-                );
+                let request = Frame::request(OP_SHUTDOWN, generation, correlation, deadline);
+                if send_packet(owned.supervisor_control.as_raw_fd(), request, &[]).is_err() {
+                    None
+                } else {
+                    let mut pollfds = [
+                        libc::pollfd {
+                            fd: owned.supervisor_pidfd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: owned.supervisor_control.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    if unsafe { libc::poll(pollfds.as_mut_ptr(), 2, 5000) } > 0
+                        && !ready(&pollfds[0])
+                        && ready(&pollfds[1])
+                    {
+                        recv_packet(owned.supervisor_control.as_raw_fd(), CONTROL_MAGIC)
+                            .ok()
+                            .filter(|packet| {
+                                packet.frame.disposition == DISPOSITION_INDETERMINATE
+                                    && packet.frame.flags & FLAG_TERMINAL != 0
+                            })
+                    } else {
+                        None
+                    }
+                }
+            })();
+            if outcome.is_none() {
+                self.take_over_dead_supervisor(generation);
             }
         }
         self.generations.clear();
@@ -508,19 +528,73 @@ fn recv_supervisor_with_host_priority(
     }
 }
 
-fn reap_adopted_children(deadline: u64) -> io::Result<()> {
+fn reap_adopted_children(
+    domain: &GenerationDomain,
+    supervisor_pidfd: i32,
+    deadline: u64,
+) -> io::Result<()> {
     loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                supervisor_pidfd as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG,
+            )
+        };
+        if result == 0 && unsafe { info.assume_init().si_pid() } != 0 {
+            break;
+        }
+        if result < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            break;
+        }
+        if monotonic_now_ns()? >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "generation supervisor remained unreaped",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         let result = unsafe {
             libc::waitid(
                 libc::P_ALL,
                 0,
-                std::ptr::null_mut(),
-                libc::WEXITED | libc::WNOHANG,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
         };
         if result == 0 {
+            let process = unsafe { info.assume_init().si_pid() };
+            if process != 0 {
+                if !domain.owns_waitable_process(process)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "waitable child belongs to a different retained generation",
+                    ));
+                }
+                let mut settled = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                if unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        process as libc::id_t,
+                        settled.as_mut_ptr(),
+                        libc::WEXITED,
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                continue;
+            }
             if monotonic_now_ns()? >= deadline {
-                return Ok(());
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "generation descendants remained unreaped",
+                ));
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
             continue;

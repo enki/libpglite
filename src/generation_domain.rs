@@ -137,6 +137,15 @@ impl GenerationDomain {
         self.procs.as_raw_fd()
     }
 
+    pub fn owns_waitable_process(&self, process: libc::pid_t) -> io::Result<bool> {
+        let membership = fs::read_to_string(format!("/proc/{process}/cgroup"))?;
+        let suffix = format!("/{}", self.cleanup_name.to_string_lossy());
+        Ok(membership
+            .lines()
+            .filter_map(|line| line.split_once("::").map(|(_, path)| path))
+            .any(|path| path.ends_with(&suffix)))
+    }
+
     pub fn contain(&self) -> io::Result<()> {
         write_all_at_current(self.kill.as_raw_fd(), b"1")
     }
