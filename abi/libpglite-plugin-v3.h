@@ -49,6 +49,21 @@ extern "C" {
 #define LIBPGLITE_PLUGIN_DISPOSITION_SUPERVISED UINT32_C(0x08)
 #define LIBPGLITE_PLUGIN_DISPOSITION_RELEASE_REQUIRED UINT32_C(0x10)
 
+/* Exact valid flag sets by disposition kind. */
+#define LIBPGLITE_PLUGIN_STARTED_FLAGS \
+    LIBPGLITE_PLUGIN_DISPOSITION_HAS_SESSION
+#define LIBPGLITE_PLUGIN_EXECUTED_EMPTY_FLAGS UINT32_C(0)
+#define LIBPGLITE_PLUGIN_EXECUTED_CARGO_FLAGS \
+    (LIBPGLITE_PLUGIN_DISPOSITION_HAS_POSTGRES_BYTES | \
+     LIBPGLITE_PLUGIN_DISPOSITION_RELEASE_REQUIRED)
+#define LIBPGLITE_PLUGIN_REFUSED_FLAGS UINT32_C(0)
+#define LIBPGLITE_PLUGIN_RETAINING_FLAGS UINT32_C(0)
+#define LIBPGLITE_PLUGIN_RETIRED_FLAGS \
+    LIBPGLITE_PLUGIN_DISPOSITION_TERMINAL
+#define LIBPGLITE_PLUGIN_INDETERMINATE_FLAGS \
+    (LIBPGLITE_PLUGIN_DISPOSITION_TERMINAL | \
+     LIBPGLITE_PLUGIN_DISPOSITION_SUPERVISED)
+
 /* Retirement proof bits. */
 #define LIBPGLITE_PLUGIN_PROOF_LEADER_REAPED UINT64_C(0x01)
 #define LIBPGLITE_PLUGIN_PROOF_PROCESS_GROUP_ABSENT UINT64_C(0x02)
@@ -214,6 +229,29 @@ typedef struct LibpglitePluginSessionDisposition {
     uint64_t reserved[2];
 } LibpglitePluginSessionDisposition;
 
+/*
+ * Valid disposition field combinations are closed:
+ *
+ * INVALID:       all fields zero; released storage only, never an API result.
+ * STARTED:       STARTED_FLAGS, nonnull session, no bytes/token/fault/proof.
+ * EXECUTED:      EXECUTED_EMPTY_FLAGS with no bytes/token, or
+ *                EXECUTED_CARGO_FLAGS with nonnull bytes, length 1..16 MiB,
+ *                and a nonnull release token; no session/fault/proof.
+ * REFUSED:       REFUSED_FLAGS, typed nonzero fault, no session/bytes/token/proof.
+ * RETAINING:     RETAINING_FLAGS, typed nonzero fault, no
+ *                session/bytes/token/proof; session_io remains bitwise exact.
+ * RETIRED:       RETIRED_FLAGS, no session/bytes/token/fault, and
+ *                retirement_proof == LIBPGLITE_PLUGIN_RETIRED_PROOF_REQUIRED.
+ * INDETERMINATE: INDETERMINATE_FLAGS, typed nonzero fault, no
+ *                session/bytes/token/proof; session_io is null and custody is
+ *                supervised.
+ *
+ * Every API result has struct_size == 96, abi_version == 3, zero reserved
+ * fields, and no unlisted flag bits. Fault domain and code are either both
+ * zero or both nonzero. Only STARTED carries session. Only nonempty EXECUTED
+ * carries bytes or requires release. Only RETIRED carries proof bits.
+ */
+
 LIBPGLITE_PLUGIN_API uint32_t
 libpglite_plugin_abi_version(void) LIBPGLITE_PLUGIN_NOEXCEPT;
 
@@ -337,6 +375,33 @@ LIBPGLITE_PLUGIN_STATIC_ASSERT(
 LIBPGLITE_PLUGIN_STATIC_ASSERT(
     offsetof(LibpglitePluginSessionDisposition, reserved) == 80,
     "disposition reserved offset");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_MAX_POSTGRES_BYTES == UINT64_C(16777216),
+    "PostgreSQL cargo cap");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_STARTED_FLAGS == UINT32_C(0x01),
+    "started flags");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_EXECUTED_EMPTY_FLAGS == UINT32_C(0),
+    "empty executed flags");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_EXECUTED_CARGO_FLAGS == UINT32_C(0x12),
+    "cargo executed flags");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_REFUSED_FLAGS == UINT32_C(0),
+    "refused flags");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_RETAINING_FLAGS == UINT32_C(0),
+    "retaining flags");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_RETIRED_FLAGS == UINT32_C(0x04),
+    "retired flags");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_INDETERMINATE_FLAGS == UINT32_C(0x0c),
+    "indeterminate flags");
+LIBPGLITE_PLUGIN_STATIC_ASSERT(
+    LIBPGLITE_PLUGIN_RETIRED_PROOF_REQUIRED == UINT64_C(0x7f),
+    "complete retirement proof");
 
 #undef LIBPGLITE_PLUGIN_ALIGNOF
 #undef LIBPGLITE_PLUGIN_STATIC_ASSERT

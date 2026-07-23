@@ -293,6 +293,99 @@ are no-ops; releasing a copied disposition frees known custody at most once. A
 token is never dereferenced or freed based on caller contents. Release zeroes
 the caller's 96-byte disposition and never releases a live session.
 
+### Exhaustive C Disposition Matrix
+
+Every returned disposition has `struct_size == 96`, `abi_version == 3`, and
+zero `reserved` fields. No flag bit outside the five named header flags is
+valid. Fault domain and fault code are either both zero or both nonzero; every
+nonzero pair must name a defined code in its domain. The following matrix is
+closed:
+
+| Kind | Exact flags | `session` | PostgreSQL bytes | `release_token` | Fault | `retirement_proof` | Generation/correlation |
+|---|---|---|---|---|---|---|---|
+| `INVALID` | `0` | `NULL` | `NULL`, `0` | `NULL` | none | `0` | both `0`; released storage only, never returned |
+| `STARTED` | `HAS_SESSION` | non-`NULL`, sole new handle | `NULL`, `0` | `NULL` | none | `0` | both nonzero; plugin generation and admitted Start correlation |
+| `EXECUTED`, empty | `0` | `NULL` | `NULL`, `0` | `NULL` | none | `0` | selected nonzero generation and correlation |
+| `EXECUTED`, cargo | `HAS_POSTGRES_BYTES | RELEASE_REQUIRED` | `NULL` | non-`NULL`, `1..=16777216` | non-`NULL`, registered | none | `0` | selected nonzero generation and correlation |
+| `REFUSED` | `0` | `NULL` | `NULL`, `0` | `NULL` | defined nonzero domain and code | `0` | selected generation or `0` before selection; readable request correlation or `0` |
+| `RETAINING` | `0` | `NULL` | `NULL`, `0` | `NULL` | defined nonzero domain and code | `0` | selected nonzero generation and correlation; `*session_io` remains bitwise exact |
+| `RETIRED` | `TERMINAL` | `NULL` | `NULL`, `0` | `NULL` | none | exactly `0x7f` | selected nonzero generation and correlation; `*session_io == NULL` |
+| `INDETERMINATE` | `TERMINAL | SUPERVISED` | `NULL` | `NULL`, `0` | `NULL` | defined nonzero domain and code | `0` | selected nonzero generation and correlation; `*session_io == NULL` |
+
+Only `STARTED` carries `session`; Retaining authority remains in the caller's
+unchanged `SessionHandle **` slot. Only nonempty `EXECUTED` carries authored
+bytes or a release token. Only `RETIRED` carries proof. `SUPERVISED` appears
+only on `INDETERMINATE`, and `TERMINAL` appears only on `RETIRED` or
+`INDETERMINATE`. Any other kind, flag, pointer/length, token, fault, proof, or
+lineage combination is a malformed plugin result and cannot be interpreted as
+success.
+
+### Root Affine Client Shutdown and Drop
+
+The root client owns exactly one non-`Clone`, non-`Copy` state:
+
+```text
+ActiveClient {
+    handle: Option<NonNull<LibpglitePluginSessionHandle>>,
+    generation: NonZeroU64,
+    next_correlation: NonZeroU64,
+    preadmitted_cancel_reaper_ticket,
+}
+```
+
+The reaper ticket is allocated and admitted before Start may return success, so
+Drop never needs a new allocation, thread, callback, or queue admission to
+preserve selected custody. Every operation reserves one strictly greater
+correlation before entering FFI and passes a local raw pointer slot by
+`SessionHandle **`.
+
+For execute, the client validates the complete disposition matrix and the raw
+slot before accepting an outcome. `EXECUTED` or `REFUSED` requires the raw slot
+to remain bitwise equal to the input handle. `INDETERMINATE` requires `NULL`.
+Authored bytes are copied into Rust-owned observation storage before the client
+calls `libpglite_plugin_session_disposition_release`. Every returned
+disposition, including malformed and cargo-free results, is passed to release
+exactly once by the receiving call frame.
+
+Explicit `retire_once(self, deadline)` consumes the client and calls
+`libpglite_plugin_session_retire(&mut raw, &request)`:
+
+- `RETAINING` requires the exact unchanged raw pointer and generation. After
+  disposition release, the client reconstructs the same affine owner with the
+  already-reserved reaper ticket; retry consumes it with a new correlation and
+  deadline.
+- `RETIRED` requires `raw == NULL`, exact flags, no fault/cargo/session/token,
+  and all seven retirement proof bits. After disposition release, no authority
+  remains.
+- `INDETERMINATE` requires `raw == NULL`, the exact terminal/supervised flags,
+  a typed fault, and zero proof. After disposition release, custody exists only
+  in the shared-library supervisor.
+- Any invalid kind/field combination or forbidden raw-slot transition is never
+  retirement success. If the raw slot remains non-`NULL`, the client transfers
+  the exact handle to its cancellation reaper; if it is `NULL`, the client
+  reports a typed malformed-ABI Indeterminate outcome.
+
+`Drop` never calls cooperative retire and never discards a live handle. It
+atomically moves the exact handle, generation, next correlation, and preadmitted
+ticket into the process-wide cancellation reaper. Each reaper attempt uses a
+new correlation, a finite absolute `CLOCK_MONOTONIC` deadline, and
+`libpglite_plugin_session_cancel(&mut raw, &request)`, then releases the returned
+disposition exactly once. `RETAINING` preserves and automatically reschedules
+the bitwise-identical handle with bounded backoff; `RETIRED` and
+`INDETERMINATE` require `NULL` and end root custody. Thus every individual
+cancellation attempt is bounded while Retaining work remains durably owned and
+retried rather than dropped.
+
+Process death is an independent containment path. Before `OPEN` can return
+`STARTED`, the shared-library owner must install the parent-liveness write end
+in session custody and the worker must admit a dedicated monitor on fd `4`.
+The monitor marks fd `4` `FD_CLOEXEC`, so backend children cannot inherit it.
+Host death closes the write end; the monitor observes EOF without acquiring an
+engine or framing lock, kills the dedicated process group, and exits. Linux
+additionally installs and race-checks `PR_SET_PDEATHSIG(SIGKILL)`.
+Parent-liveness containment does not depend on Rust Drop, the request stream,
+worker responsiveness, or disposition release.
+
 ### Frozen Worker Protocol
 
 Every stdin/stdout frame has one 64-byte little-endian header:
@@ -333,6 +426,44 @@ database, environment map, Postgres-prefix injection, JSON, or configuration DTO
 appears in the ABI or worker framing. `RETIRE` requests and responses have no
 body.
 
+### Exhaustive Worker Frame Matrix
+
+Every response echoes the request operation, generation, correlation, and
+deadline. Request `kind`, `fault_domain`, and `fault_code` are zero. Success
+responses have zero fault domain/code; fault responses have a defined nonzero
+pair. Every reserved field and every unlisted flag bit is zero. The following
+operation, direction, and flag combinations are exhaustive:
+
+| Operation | Direction/outcome | Exact flags | Kind | Body length | Fault |
+|---|---|---|---|---:|---|
+| `OPEN` | request | `0` | `0` | `0` | none |
+| `OPEN` | response/start | `RESPONSE` | `STARTED` | `0` | none |
+| `OPEN` | response/refusal | `RESPONSE` | `REFUSED` | `0` | defined nonzero pair |
+| `OPEN` | response/uncertain | `RESPONSE | TERMINAL` | `INDETERMINATE` | `0` | defined nonzero pair |
+| `EXECUTE` | request | `0` | `0` | `1..=16777216` | none |
+| `EXECUTE` | response/success | `RESPONSE` | `EXECUTED` | `0..=16777216` | none |
+| `EXECUTE` | response/refusal | `RESPONSE` | `REFUSED` | `0` | defined nonzero pair |
+| `EXECUTE` | response/uncertain | `RESPONSE | TERMINAL` | `INDETERMINATE` | `0` | defined nonzero pair |
+| `RETIRE` | request | `TERMINAL` | `0` | `0` | none |
+| `RETIRE` | response/pre-selection refusal | `RESPONSE` | `REFUSED` | `0` | defined nonzero pair |
+| `RETIRE` | response/retaining | `RESPONSE` | `RETAINING` | `0` | defined nonzero pair |
+| `RETIRE` | response/retired engine | `RESPONSE | TERMINAL` | `RETIRED` | `0` | none |
+| `RETIRE` | response/uncertain | `RESPONSE | TERMINAL` | `INDETERMINATE` | `0` | defined nonzero pair |
+
+All requests require nonzero generation, correlation, and deadline. `OPEN` uses
+the newly plugin-minted generation; later requests use the selected generation
+and a strictly greater correlation. A stale-generation or replay refusal does
+not select engine work. A worker-level Retire refusal is mapped by the
+shared-library session owner to C `RETAINING/RETIREMENT_WORKER_REFUSED`, because
+the C terminal call has already selected session custody but committed no
+destructive action.
+
+`RESPONSE` is forbidden on requests. It is mandatory on responses. `TERMINAL`
+is mandatory only on a Retire request and on `RETIRED` or `INDETERMINATE`
+responses; it is forbidden on every other frame. No operation accepts a kind or
+body shape from another row. There is no Cancel operation or unsolicited frame.
+A mismatch is a transport violation, never an alternate interpretation.
+
 A worker `RETIRED` response proves only engine retirement. The shared-library
 owner may return the C `RETIRED` disposition only after proving all bits in
 `LIBPGLITE_PLUGIN_RETIRED_PROOF_REQUIRED`: leader reap, process-group absence,
@@ -370,16 +501,19 @@ lose the final process/transport proof.
 4. Implement the six shared-library exports over `native/src/session.rs`; no
    seventh export and no backend symbol belongs to the library.
 5. Add exact bundle resolution and package co-location, then update build,
-   release, doctor, and preflight surfaces only after the owner transition is
-   executable.
+   release, doctor, and runtime-admission preflight surfaces only after the
+   owner transition is executable. The retained source preflight may enforce
+   this frozen header/contract without claiming runtime admission.
 
 Compiler fallout is the implementation map. Stale callers, fixtures, package
 scripts, and observations are not patched before the owner move.
 
 ### Acceptance Gates
 
-- C11 and C++ header compilation plus Rust `repr(C)` size, alignment, offset,
-  discriminant, and negative-construction tests.
+- Retained preflight compiles the header as C11 with both GCC and Clang and as
+  C++17 with both G++ and Clang++, exercising its size, alignment, and offset
+  assertions; Rust `repr(C)`, discriminant, and negative-construction tests are
+  added with implementation.
 - Shared-library defined exports exactly equal `abi/plugin-v3.symbols`; the
   worker defines none of those symbols and exposes the required backend symbols.
 - Start/execute/retire/cancel tests cover exact pointer preservation,
