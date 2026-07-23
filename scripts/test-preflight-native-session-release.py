@@ -27,12 +27,13 @@ class PreflightNativeSessionReleaseTest(unittest.TestCase):
         text = SCRIPT.read_text()
         self.assertIn("cargo test --all-features --workspace", text)
         self.assertIn("stale shared-library surface", text)
-        self.assertIn("MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM", (
+        self.assertIn("NativeBrokerClient", (
             pathlib.Path(__file__).parents[1] / "src" / "native_session.rs"
         ).read_text())
         self.assertIn("cargo package -p libpglite", text)
         self.assertIn("abi/plugin-v3.symbols", text)
-        self.assertIn("does not claim those runtime products", text)
+        self.assertIn("build-native-runtime-bundle.sh", text)
+        self.assertIn("doctor-native-runtime-bundle.sh", text)
         self.assertIn("abi/libpglite-plugin-v3.h", text)
 
     def test_preflight_hard_cuts_old_product_names(self):
