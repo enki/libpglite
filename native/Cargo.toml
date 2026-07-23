@@ -10,12 +10,16 @@ build = "build.rs"
 path = "src/lib.rs"
 doctest = false
 
+[[bin]]
+name = "libpglite-native-worker"
+path = "src/bin/libpglite-native-worker.rs"
+
 [features]
 internal-adapter = []
 
 [dependencies]
 libc = "0.2"
-libpglite = { path = ".." }
+libpglite = { version = "0.1.0", path = ".." }
 
 [dev-dependencies]
 static_assertions = "1"

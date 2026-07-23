@@ -15,6 +15,9 @@ include = [
     "/Cargo.toml",
     "/LICENSE",
     "/README.md",
+    "/docs/DURABLE-NATIVE-SESSION-REPAIR-CONTRACT.md",
+    "/scripts/build-native-runtime-bundle.sh",
+    "/scripts/doctor-native-runtime-bundle.sh",
     "/src/**",
     "/tests/**",
 ]
@@ -26,6 +29,15 @@ resolver = "2"
 [lib]
 path = "src/lib.rs"
 doctest = false
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "libpglite-native-broker"
+path = "src/bin/libpglite-native-broker.rs"
+
+[[bin]]
+name = "libpglite-native-generation-supervisor"
+path = "src/bin/libpglite-native-generation-supervisor.rs"
 
 [dependencies]
 libc = "0.2"

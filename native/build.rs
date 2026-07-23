@@ -29,19 +29,32 @@ fn main() {
     for input in link_inputs {
         match input {
             NativeLinkInput::Object(path) => {
-                println!("cargo:rustc-link-arg={}", path.display());
+                println!(
+                    "cargo:rustc-link-arg-bin=libpglite-native-worker={}",
+                    path.display()
+                );
             }
             NativeLinkInput::Archive(path) => {
                 if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-                    println!("cargo:rustc-link-arg=-Wl,-force_load,{}", path.display());
+                    println!(
+                        "cargo:rustc-link-arg-bin=libpglite-native-worker=-Wl,-force_load,{}",
+                        path.display()
+                    );
                 } else {
-                    println!("cargo:rustc-link-arg=-Wl,--whole-archive");
-                    println!("cargo:rustc-link-arg={}", path.display());
-                    println!("cargo:rustc-link-arg=-Wl,--no-whole-archive");
+                    println!(
+                        "cargo:rustc-link-arg-bin=libpglite-native-worker=-Wl,--whole-archive"
+                    );
+                    println!(
+                        "cargo:rustc-link-arg-bin=libpglite-native-worker={}",
+                        path.display()
+                    );
+                    println!(
+                        "cargo:rustc-link-arg-bin=libpglite-native-worker=-Wl,--no-whole-archive"
+                    );
                 }
             }
             NativeLinkInput::LinkArg(arg) => {
-                println!("cargo:rustc-link-arg={arg}");
+                println!("cargo:rustc-link-arg-bin=libpglite-native-worker={arg}");
             }
             NativeLinkInput::BackendExportSymbol => {}
         }

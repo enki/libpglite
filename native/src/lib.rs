@@ -291,6 +291,303 @@ impl NativeWorkerEngine {
     }
 }
 
+/// Entrypoint used only by the packaged worker executable. The broker and
+/// supervisor crates never depend on this crate, so backend objects cannot be
+/// linked into either external owner or the six-symbol shared library.
+pub fn run_worker_from_inherited_transport() -> std::io::Result<()> {
+    worker_process::run()
+}
+
+mod worker_process {
+    use super::NativeWorkerEngine;
+    use libpglite::PgliteConfig;
+    use std::io;
+    use std::os::fd::RawFd;
+    use std::panic::{self, AssertUnwindSafe};
+
+    const FD: RawFd = 3;
+    const MAGIC: [u8; 8] = *b"LPG3WRK\0";
+    const VERSION: u16 = 3;
+    const SIZE: usize = 64;
+    const MAX_BODY: usize = 16 * 1024 * 1024;
+    const RESPONSE: u16 = 1;
+    const TERMINAL: u16 = 2;
+    const OPEN: u16 = 1;
+    const EXECUTE: u16 = 2;
+    const RETIRE: u16 = 3;
+    const STARTED: u16 = 1;
+    const EXECUTED: u16 = 2;
+    const REFUSED: u16 = 3;
+    const RETIRED: u16 = 5;
+    const INDETERMINATE: u16 = 6;
+    const SESSION_DOMAIN: u16 = 3;
+    const TRANSPORT_DOMAIN: u16 = 4;
+    const WORKER_DOMAIN: u16 = 5;
+
+    #[derive(Clone, Copy)]
+    struct Frame {
+        operation: u16,
+        flags: u16,
+        body_len: u32,
+        disposition: u16,
+        fault_domain: u16,
+        fault_code: u32,
+        generation: u64,
+        correlation: u64,
+        deadline: u64,
+        proof: u64,
+    }
+
+    pub(super) fn run() -> io::Result<()> {
+        match panic::catch_unwind(AssertUnwindSafe(run_inner)) {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::other("native worker panicked")),
+        }
+    }
+
+    fn run_inner() -> io::Result<()> {
+        let mut engine = None;
+        let mut generation = 0;
+        let mut last_correlation = 0;
+        let mut startup_seen = false;
+        loop {
+            let mut header = [0_u8; SIZE];
+            read_exact(FD, &mut header)?;
+            let request = match decode(&header) {
+                Ok(frame) => frame,
+                Err((domain, code)) => {
+                    // A malformed header has no trustworthy correspondence;
+                    // closing the channel makes the external owner quarantine.
+                    let _ = (domain, code);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed worker frame",
+                    ));
+                }
+            };
+            let mut body = vec![0_u8; request.body_len as usize];
+            read_exact(FD, &mut body)?;
+            if request.correlation == 0 || request.correlation <= last_correlation {
+                respond(request, REFUSED, SESSION_DOMAIN, 6, &[])?;
+                continue;
+            }
+            if monotonic_now_ns()? >= request.deadline {
+                respond(request, REFUSED, WORKER_DOMAIN, 5, &[])?;
+                continue;
+            }
+            match request.operation {
+                OPEN if generation == 0 && body.is_empty() && request.generation != 0 => {
+                    let config = PgliteConfig::new("external-native-generation", ".");
+                    match NativeWorkerEngine::start(config) {
+                        Ok(opened) => {
+                            generation = request.generation;
+                            last_correlation = request.correlation;
+                            engine = Some(opened);
+                            respond(request, STARTED, 0, 0, &[])?;
+                        }
+                        Err(_) => {
+                            respond(request, INDETERMINATE, WORKER_DOMAIN, 2, &[])?;
+                            return Ok(());
+                        }
+                    }
+                }
+                EXECUTE if request.generation == generation && engine.is_some() => {
+                    if !startup_seen {
+                        if !authentic_startup_message(&body) {
+                            respond(request, REFUSED, SESSION_DOMAIN, 8, &[])?;
+                            continue;
+                        }
+                        startup_seen = true;
+                    } else if authentic_startup_message(&body) {
+                        respond(request, REFUSED, SESSION_DOMAIN, 9, &[])?;
+                        continue;
+                    }
+                    match engine.as_mut().unwrap().execute_protocol(&body) {
+                        Ok(output) => {
+                            last_correlation = request.correlation;
+                            respond(request, EXECUTED, 0, 0, &output)?;
+                        }
+                        Err(_) => {
+                            respond(request, INDETERMINATE, WORKER_DOMAIN, 3, &[])?;
+                            return Ok(());
+                        }
+                    }
+                }
+                RETIRE
+                    if request.generation == generation && engine.is_some() && body.is_empty() =>
+                {
+                    match engine.take().unwrap().retire_session() {
+                        Ok(_) => {
+                            last_correlation = request.correlation;
+                            let _ = last_correlation;
+                            respond(request, RETIRED, 0, 0, &[])?;
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            respond(request, INDETERMINATE, WORKER_DOMAIN, 4, &[])?;
+                            return Ok(());
+                        }
+                    }
+                }
+                _ => respond(request, REFUSED, TRANSPORT_DOMAIN, 9, &[])?,
+            }
+        }
+    }
+
+    fn authentic_startup_message(body: &[u8]) -> bool {
+        if body.len() < 8 {
+            return false;
+        }
+        let length = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+        let protocol = u32::from_be_bytes(body[4..8].try_into().unwrap());
+        length == body.len() && protocol == 196_608 && body.last() == Some(&0)
+    }
+
+    fn decode(bytes: &[u8; SIZE]) -> Result<Frame, (u16, u32)> {
+        if bytes[0..8] != MAGIC {
+            return Err((TRANSPORT_DOMAIN, 6));
+        }
+        if u16::from_le_bytes(bytes[8..10].try_into().unwrap()) != VERSION {
+            return Err((TRANSPORT_DOMAIN, 7));
+        }
+        if u16::from_le_bytes(bytes[10..12].try_into().unwrap()) as usize != SIZE {
+            return Err((TRANSPORT_DOMAIN, 8));
+        }
+        if bytes[28..32] != [0; 4] {
+            return Err((TRANSPORT_DOMAIN, 11));
+        }
+        let body_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        if body_len as usize > MAX_BODY {
+            return Err((TRANSPORT_DOMAIN, 12));
+        }
+        let frame = Frame {
+            operation: u16::from_le_bytes(bytes[12..14].try_into().unwrap()),
+            flags: u16::from_le_bytes(bytes[14..16].try_into().unwrap()),
+            body_len,
+            disposition: u16::from_le_bytes(bytes[20..22].try_into().unwrap()),
+            fault_domain: u16::from_le_bytes(bytes[22..24].try_into().unwrap()),
+            fault_code: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            generation: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+            correlation: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+            deadline: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            proof: u64::from_le_bytes(bytes[56..64].try_into().unwrap()),
+        };
+        if frame.flags != 0
+            || frame.disposition != 0
+            || frame.fault_domain != 0
+            || frame.fault_code != 0
+            || frame.proof != 0
+        {
+            return Err((TRANSPORT_DOMAIN, 10));
+        }
+        Ok(frame)
+    }
+
+    fn respond(
+        request: Frame,
+        disposition: u16,
+        fault_domain: u16,
+        fault_code: u32,
+        body: &[u8],
+    ) -> io::Result<()> {
+        let flags = RESPONSE
+            | if matches!(disposition, RETIRED | INDETERMINATE) {
+                TERMINAL
+            } else {
+                0
+            };
+        let mut bytes = [0_u8; SIZE];
+        bytes[0..8].copy_from_slice(&MAGIC);
+        bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        bytes[10..12].copy_from_slice(&(SIZE as u16).to_le_bytes());
+        bytes[12..14].copy_from_slice(&request.operation.to_le_bytes());
+        bytes[14..16].copy_from_slice(&flags.to_le_bytes());
+        bytes[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes[20..22].copy_from_slice(&disposition.to_le_bytes());
+        bytes[22..24].copy_from_slice(&fault_domain.to_le_bytes());
+        bytes[24..28].copy_from_slice(&fault_code.to_le_bytes());
+        bytes[32..40].copy_from_slice(&request.generation.to_le_bytes());
+        bytes[40..48].copy_from_slice(&request.correlation.to_le_bytes());
+        bytes[48..56].copy_from_slice(&request.deadline.to_le_bytes());
+        write_all(FD, &bytes)?;
+        write_all(FD, body)
+    }
+
+    fn monotonic_now_ns() -> io::Result<u64> {
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let time = unsafe { time.assume_init() };
+        Ok((time.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(time.tv_nsec as u64))
+    }
+
+    fn read_exact(fd: RawFd, bytes: &mut [u8]) -> io::Result<()> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let read = unsafe {
+                libc::read(
+                    fd,
+                    bytes[offset..].as_mut_ptr().cast(),
+                    bytes.len() - offset,
+                )
+            };
+            if read < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(error);
+            }
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "worker owner closed transport",
+                ));
+            }
+            offset += read as usize;
+        }
+        Ok(())
+    }
+
+    fn write_all(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let written =
+                unsafe { libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset) };
+            if written < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(error);
+            }
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "worker response stalled",
+                ));
+            }
+            offset += written as usize;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn first_authentic_startup_is_structural_not_host_metadata() {
+            let startup = [0, 0, 0, 9, 0, 3, 0, 0, 0];
+            assert!(authentic_startup_message(&startup));
+            assert!(!authentic_startup_message(b"host-id"));
+        }
+    }
+}
+
 impl Drop for NativeWorkerEngine {
     fn drop(&mut self) {
         #[cfg(libpglite_native_link_pglite)]
@@ -1185,8 +1482,8 @@ impl Drop for CapturedFd {
 fn create_capture_file(label: &'static str) -> PgliteResult<(PathBuf, File)> {
     for _ in 0..100 {
         let sequence = NATIVE_STDIO_CAPTURE_SEQUENCE.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "libpglite-native-stdio-{}-{label}-{sequence}.log",
+        let path = PathBuf::from(format!(
+            ".libpglite-native-stdio-{}-{label}-{sequence}.log",
             std::process::id()
         ));
         match OpenOptions::new()
@@ -1222,10 +1519,14 @@ fn postgres_prefix(config: &PgliteConfig) -> PgliteResult<PathBuf> {
         .environment
         .iter()
         .find_map(|(key, value)| (key == POSTGRES_PREFIX_ENV).then(|| PathBuf::from(value)))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|worker| worker.parent().map(|directory| directory.join("postgres")))
+                .filter(|prefix| prefix.join("bin/initdb").is_file())
+        })
         .ok_or_else(|| {
-            PgliteError::initialize(format!(
-                "native PGlite requires {POSTGRES_PREFIX_ENV} in the runtime environment"
-            ))
+            PgliteError::initialize("native PGlite worker bundle is missing its PostgreSQL prefix")
         })
 }
 

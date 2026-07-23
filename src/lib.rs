@@ -1,4 +1,4 @@
-//! Supervised native PGlite session ownership.
+//! Affine client boundary for externally owned native PGlite generations.
 //!
 //! This crate owns the Rust process-session lifecycle boundary. It deliberately
 //! does not expose process, driver, output, Postgres, Emscripten, wasm2c, or
@@ -9,8 +9,14 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
-#[allow(dead_code)]
+#[cfg(unix)]
+mod broker_protocol;
+#[cfg(unix)]
+mod bundle;
+#[cfg(unix)]
 mod native_session;
+#[cfg(unix)]
+mod plugin;
 
 pub type PgliteResult<T> = Result<T, PgliteError>;
 
