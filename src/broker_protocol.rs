@@ -294,12 +294,12 @@ pub fn send_packet(socket: RawFd, frame: Frame, rights: &[RawFd]) -> io::Result<
     message.msg_iovlen = 1;
     if !rights.is_empty() {
         message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = control.len();
+        message.msg_controllen = control.len() as _;
         unsafe {
             let header = libc::CMSG_FIRSTHDR(&message);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of_val(rights) as u32) as usize;
+            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of_val(rights) as u32) as _;
             ptr::copy_nonoverlapping(
                 rights.as_ptr(),
                 libc::CMSG_DATA(header).cast(),
@@ -337,7 +337,7 @@ pub fn recv_packet(
     message.msg_iov = &mut iov;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = control.len();
+    message.msg_controllen = control.len() as _;
     let received =
         cvt_ssize(unsafe { libc::recvmsg(socket, &mut message, libc::MSG_CMSG_CLOEXEC) })
             .map_err(|_| ProtocolFault::new(FAULT_TRANSPORT, TRANSPORT_TRUNCATED_HEADER))?;
@@ -353,9 +353,8 @@ pub fn recv_packet(
         let mut header = libc::CMSG_FIRSTHDR(&message);
         while !header.is_null() {
             if (*header).cmsg_level == libc::SOL_SOCKET {
-                let payload = (*header)
-                    .cmsg_len
-                    .saturating_sub(libc::CMSG_LEN(0) as usize);
+                let payload =
+                    ((*header).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
                 let count = payload / mem::size_of::<RawFd>();
                 if (*header).cmsg_type == libc::SCM_RIGHTS {
                     for index in 0..count {
@@ -383,6 +382,7 @@ pub fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
 }
 
+#[cfg(target_os = "linux")]
 pub fn memfd_from_bytes(name: &CStr, bytes: &[u8]) -> io::Result<OwnedFd> {
     let fd = cvt(unsafe {
         libc::syscall(
@@ -418,6 +418,14 @@ pub fn memfd_from_bytes(name: &CStr, bytes: &[u8]) -> io::Result<OwnedFd> {
         )
     })?;
     Ok(owned)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn memfd_from_bytes(_name: &CStr, _bytes: &[u8]) -> io::Result<OwnedFd> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "descriptor-sealed native bodies require Linux",
+    ))
 }
 
 pub fn read_body(fd: RawFd, length: usize) -> Result<Vec<u8>, ProtocolFault> {
@@ -505,14 +513,32 @@ fn pidfd_identity(fd: RawFd) -> io::Result<(String, String)> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn open_pidfd(pid: libc::pid_t) -> io::Result<OwnedFd> {
     let fd = cvt(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int })?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn open_pidfd(_pid: libc::pid_t) -> io::Result<OwnedFd> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "kernel process capabilities require Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
 pub fn set_subreaper() -> io::Result<()> {
     cvt(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) })?;
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_subreaper() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "generation subreaping requires Linux",
+    ))
 }
 
 pub fn exec_with_control(executable: &Path, control: RawFd) -> io::Result<()> {
@@ -629,6 +655,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sealed_body_rejects_trailing_data() {
         let name = c"libpglite-test";

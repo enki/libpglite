@@ -611,7 +611,7 @@ fn spawn_worker_directly_in_domain(
             unsafe { libc::_exit(126) }
         }
         unsafe {
-            libc::close_range(5, u32::MAX, 0);
+            libc::syscall(libc::SYS_close_range, 5_u32, u32::MAX, 0_u32);
             let argv = [worker_path.as_ptr(), std::ptr::null()];
             let env = CString::new("LIBPGLITE_EXTERNAL_WORKER=1").unwrap();
             let envp = [env.as_ptr(), std::ptr::null()];
