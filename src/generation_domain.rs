@@ -385,7 +385,12 @@ pub fn persist_terminal(
             name.as_ptr(),
             record.as_ptr().cast(),
             record.len(),
-            libc::XATTR_REPLACE,
+            // A terminal record is also the durable rollback for an armed
+            // generation whose ACTIVE publication never committed.  Using an
+            // upsert here keeps that pre-publication custody representable:
+            // it replaces ACTIVE after publication and creates the terminal
+            // seal when arming or ACTIVE fsync failed first.
+            0,
         )
     })?;
     cvt(unsafe { libc::fsync(storage) })?;

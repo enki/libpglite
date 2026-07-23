@@ -47,6 +47,17 @@ struct Supervisor {
     host_lost: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExchangeEvent {
+    HostLost,
+    BrokerLost,
+    WorkerLost,
+    ControlSelected,
+    WorkerReady,
+    WorkerTerminal,
+    None,
+}
+
 pub fn run_from_inherited_control() -> io::Result<()> {
     set_subreaper()?;
     cvt(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
@@ -109,7 +120,20 @@ pub fn run_from_inherited_control() -> io::Result<()> {
         packet.frame.correlation,
         packet.frame.deadline_mono_ns,
     );
-    let opened = supervisor.worker_exchange(open, &[])?;
+    let opened = match supervisor.worker_exchange(open, &[]) {
+        Ok(opened) => opened,
+        Err(_) => {
+            supervisor.contain_and_persist(
+                packet.frame.correlation,
+                TerminalDisposition::Quarantined,
+                FAULT_WORKER,
+                WORKER_ENGINE_START,
+            )?;
+            let response = Frame::indeterminate(packet.frame, SUPERVISOR_CHANNEL_TERMINAL);
+            send_packet(supervisor.control.as_raw_fd(), response, &[])?;
+            return Ok(());
+        }
+    };
     if opened.disposition != DISPOSITION_STARTED {
         supervisor.contain_and_persist(
             packet.frame.correlation,
@@ -165,8 +189,14 @@ impl Supervisor {
             ];
             cvt(unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) })?;
             if ready(&pollfds[0]) {
-                self.domain.contain()?;
                 self.host_lost = true;
+                self.contain_and_persist(
+                    self.last_correlation,
+                    TerminalDisposition::Quarantined,
+                    FAULT_SUPERVISOR,
+                    SUPERVISOR_OWNER_LOST,
+                )?;
+                self.terminal = true;
                 continue;
             }
             if ready(&pollfds[1]) {
@@ -193,7 +223,7 @@ impl Supervisor {
                     monotonic_now_ns()?.saturating_add(1_000_000_000),
                 );
                 let response = Frame::indeterminate(request, SUPERVISOR_PRIMARY_EXITED_EARLY);
-                let _ = send_packet(self.control.as_raw_fd(), response, &[]);
+                send_packet(self.control.as_raw_fd(), response, &[])?;
                 self.terminal = true;
                 continue;
             }
@@ -229,7 +259,7 @@ impl Supervisor {
         if let Err(fault) = request.validate_request() {
             return send_packet(
                 self.control.as_raw_fd(),
-                Frame::refused(request, fault.domain, fault.code),
+                preselection_response(request, fault.domain, fault.code),
                 &[],
             );
         }
@@ -243,14 +273,14 @@ impl Supervisor {
         if request.correlation == 0 || request.correlation <= self.last_correlation {
             return send_packet(
                 self.control.as_raw_fd(),
-                Frame::refused(request, FAULT_SESSION, SESSION_CORRELATION_REPLAY),
+                preselection_response(request, FAULT_SESSION, SESSION_CORRELATION_REPLAY),
                 &[],
             );
         }
         if monotonic_now_ns()? >= request.deadline_mono_ns {
             return send_packet(
                 self.control.as_raw_fd(),
-                Frame::refused(request, FAULT_SESSION, SESSION_DEADLINE_BEFORE_COMMIT),
+                preselection_response(request, FAULT_SESSION, SESSION_DEADLINE_BEFORE_COMMIT),
                 &[],
             );
         }
@@ -311,7 +341,7 @@ impl Supervisor {
                 if !rights.is_empty() || request.body_len != 0 {
                     return send_packet(
                         self.control.as_raw_fd(),
-                        Frame::refused(request, FAULT_TRANSPORT, TRANSPORT_BAD_FLAGS),
+                        preselection_response(request, FAULT_TRANSPORT, TRANSPORT_BAD_FLAGS),
                         &[],
                     );
                 }
@@ -346,7 +376,7 @@ impl Supervisor {
                 if !rights.is_empty() || request.body_len != 0 {
                     return send_packet(
                         self.control.as_raw_fd(),
-                        Frame::refused(request, FAULT_TRANSPORT, TRANSPORT_BAD_FLAGS),
+                        preselection_response(request, FAULT_TRANSPORT, TRANSPORT_BAD_FLAGS),
                         &[],
                     );
                 }
@@ -490,43 +520,67 @@ impl Supervisor {
         domain: u16,
         code: u32,
     ) -> io::Result<()> {
-        let _ = self.journal.record(
+        self.journal.record(
             self.generation,
             correlation,
             OP_CANCEL,
             JournalPhase::Containing,
             code as u64,
-        );
-        let _ = self.domain.contain();
+        )?;
+        self.domain.contain()?;
         let deadline = monotonic_now_ns()?.saturating_add(5_000_000_000);
-        let _ = wait_domain_empty(&self.domain, deadline);
-        let _ = reap_all_generation_children(deadline);
-        let _ = persist_terminal(
+        if !wait_domain_empty(&self.domain, deadline)? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "generation remained populated while quarantining",
+            ));
+        }
+        self.journal.record(
+            self.generation,
+            correlation,
+            OP_CANCEL,
+            JournalPhase::LiveEmpty,
+            code as u64,
+        )?;
+        if !reap_all_generation_children(deadline)? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "generation descendants remained unreaped while quarantining",
+            ));
+        }
+        self.journal.record(
+            self.generation,
+            correlation,
+            OP_CANCEL,
+            JournalPhase::Reaped,
+            code as u64,
+        )?;
+        persist_terminal(
             self.storage.as_raw_fd(),
             self.generation,
             correlation,
             disposition,
             domain,
             code,
-        );
+        )?;
         let phase = match disposition {
             TerminalDisposition::Retired => JournalPhase::Retired,
             TerminalDisposition::Quarantined => JournalPhase::Quarantined,
             TerminalDisposition::Unrecoverable => JournalPhase::Unrecoverable,
         };
-        let _ = self
-            .journal
-            .record(self.generation, correlation, OP_CANCEL, phase, code as u64);
+        self.journal
+            .record(self.generation, correlation, OP_CANCEL, phase, code as u64)?;
         Ok(())
     }
 
     fn worker_exchange(&mut self, mut request: Frame, body: &[u8]) -> io::Result<Frame> {
         request.magic = WORKER_MAGIC;
         request.body_len = body.len() as u32;
-        write_all(self.worker_transport.as_raw_fd(), &request.encode())?;
-        write_all(self.worker_transport.as_raw_fd(), body)?;
+        set_nonblocking(self.worker_transport.as_raw_fd())?;
+        self.write_worker_frame(&request.encode(), request.deadline_mono_ns)?;
+        self.write_worker_frame(body, request.deadline_mono_ns)?;
         let mut header = [0_u8; FRAME_SIZE];
-        read_exact(self.worker_transport.as_raw_fd(), &mut header)?;
+        self.read_worker_frame(&mut header, request.deadline_mono_ns)?;
         let response = Frame::decode(&header, WORKER_MAGIC).map_err(protocol_io)?;
         if response.operation != request.operation
             || response.generation != request.generation
@@ -540,12 +594,196 @@ impl Supervisor {
         }
         if response.body_len > 0 {
             let mut body = vec![0_u8; response.body_len as usize];
-            read_exact(self.worker_transport.as_raw_fd(), &mut body)?;
+            self.read_worker_frame(&mut body, request.deadline_mono_ns)?;
             set_worker_body(body)?;
         } else {
             set_worker_body(Vec::new())?;
         }
         Ok(response)
+    }
+
+    fn write_worker_frame(&mut self, bytes: &[u8], deadline: u64) -> io::Result<()> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            self.poll_worker(libc::POLLOUT, deadline)?;
+            let written = unsafe {
+                libc::write(
+                    self.worker_transport.as_raw_fd(),
+                    bytes[offset..].as_ptr().cast(),
+                    bytes.len() - offset,
+                )
+            };
+            if written > 0 {
+                offset += written as usize;
+                continue;
+            }
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "worker transport stalled during frame",
+                ));
+            }
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
+                continue;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn read_worker_frame(&mut self, bytes: &mut [u8], deadline: u64) -> io::Result<()> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            self.poll_worker(libc::POLLIN, deadline)?;
+            match read_worker_chunk(self.worker_transport.as_raw_fd(), &mut bytes[offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "partial worker frame",
+                    ));
+                }
+                Ok(received) => {
+                    offset += received;
+                    continue;
+                }
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_worker(&mut self, worker_events: i16, deadline: u64) -> io::Result<()> {
+        loop {
+            let now = monotonic_now_ns()?;
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "selected worker exchange exceeded its deadline",
+                ));
+            }
+            let timeout = deadline.saturating_sub(now).saturating_add(999_999) / 1_000_000;
+            let mut pollfds = [
+                libc::pollfd {
+                    fd: if self.host_lost {
+                        -1
+                    } else {
+                        self.host_pidfd.as_raw_fd()
+                    },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.broker_pidfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.worker_pidfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.control.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.worker_transport.as_raw_fd(),
+                    events: worker_events,
+                    revents: 0,
+                },
+            ];
+            let result = unsafe {
+                libc::poll(
+                    pollfds.as_mut_ptr(),
+                    pollfds.len() as libc::nfds_t,
+                    timeout.min(i32::MAX as u64) as i32,
+                )
+            };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(error);
+            }
+            if result == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "selected worker exchange exceeded its deadline",
+                ));
+            }
+            // Owner loss and cancellation/control readiness win over a worker
+            // byte becoming ready in the same poll cycle.
+            match classify_exchange_event(&pollfds, worker_events) {
+                ExchangeEvent::HostLost => {
+                    self.host_lost = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "host lost during selected worker exchange",
+                    ));
+                }
+                ExchangeEvent::BrokerLost => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "broker lost during selected worker exchange",
+                    ));
+                }
+                ExchangeEvent::WorkerLost => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "worker exited during selected exchange",
+                    ));
+                }
+                ExchangeEvent::ControlSelected => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "terminal control selected during worker exchange",
+                    ));
+                }
+                ExchangeEvent::WorkerReady => return Ok(()),
+                ExchangeEvent::WorkerTerminal => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "worker transport became terminal during frame",
+                    ));
+                }
+                ExchangeEvent::None => continue,
+            }
+        }
+    }
+}
+
+fn classify_exchange_event(pollfds: &[libc::pollfd; 5], worker_events: i16) -> ExchangeEvent {
+    if ready(&pollfds[0]) {
+        ExchangeEvent::HostLost
+    } else if ready(&pollfds[1]) {
+        ExchangeEvent::BrokerLost
+    } else if ready(&pollfds[2]) {
+        ExchangeEvent::WorkerLost
+    } else if ready(&pollfds[3]) {
+        ExchangeEvent::ControlSelected
+    } else if pollfds[4].revents & worker_events != 0 {
+        ExchangeEvent::WorkerReady
+    } else if ready(&pollfds[4]) {
+        ExchangeEvent::WorkerTerminal
+    } else {
+        ExchangeEvent::None
+    }
+}
+
+fn read_worker_chunk(fd: RawFd, bytes: &mut [u8]) -> io::Result<usize> {
+    let received = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+    if received < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(received as usize)
     }
 }
 
@@ -651,6 +889,12 @@ fn stream_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) })
 }
 
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = cvt(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+    cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+    Ok(())
+}
+
 fn receive_exact_body(request: &Frame, rights: &[OwnedFd]) -> io::Result<Vec<u8>> {
     if request.body_len == 0 {
         if rights.is_empty() {
@@ -668,6 +912,17 @@ fn receive_exact_body(request: &Frame, rights: &[OwnedFd]) -> io::Result<Vec<u8>
         ));
     };
     read_body(body.as_raw_fd(), request.body_len as usize).map_err(protocol_io)
+}
+
+fn preselection_response(request: Frame, domain: u16, code: u32) -> Frame {
+    if request.operation == OP_CANCEL {
+        // Cancellation has consumed no generation fact at this point.  The
+        // affine client therefore keeps the bitwise-identical authority and
+        // may retry with a fresh correlation.
+        Frame::retaining(request, domain, code)
+    } else {
+        Frame::refused(request, domain, code)
+    }
 }
 
 fn wait_domain_empty(domain: &DomainCustody, deadline: u64) -> io::Result<bool> {
@@ -770,4 +1025,72 @@ fn ready(pollfd: &libc::pollfd) -> bool {
 }
 fn protocol_io(fault: ProtocolFault) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, fault)
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+
+    fn pollfds(revents: [i16; 5]) -> [libc::pollfd; 5] {
+        revents.map(|revents| libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents,
+        })
+    }
+
+    #[test]
+    fn cancellation_refusal_before_selection_is_affine_retaining() {
+        let cancel = Frame::request(OP_CANCEL, 7, 11, 13);
+        let response = preselection_response(cancel, FAULT_SESSION, SESSION_CORRELATION_REPLAY);
+        assert_eq!(response.disposition, DISPOSITION_RETAINING);
+        assert_eq!(response.generation, cancel.generation);
+        assert_eq!(response.correlation, cancel.correlation);
+        assert_eq!(response.flags, FLAG_RESPONSE);
+    }
+
+    #[test]
+    fn owner_loss_and_cancel_win_over_simultaneous_worker_readiness() {
+        let all_ready = pollfds([
+            libc::POLLIN,
+            libc::POLLIN,
+            libc::POLLIN,
+            libc::POLLIN,
+            libc::POLLIN,
+        ]);
+        assert_eq!(
+            classify_exchange_event(&all_ready, libc::POLLIN),
+            ExchangeEvent::HostLost
+        );
+        let broker_and_worker = pollfds([0, libc::POLLIN, 0, 0, libc::POLLIN]);
+        assert_eq!(
+            classify_exchange_event(&broker_and_worker, libc::POLLIN),
+            ExchangeEvent::BrokerLost
+        );
+        let cancel_and_worker = pollfds([0, 0, 0, libc::POLLIN, libc::POLLIN]);
+        assert_eq!(
+            classify_exchange_event(&cancel_and_worker, libc::POLLIN),
+            ExchangeEvent::ControlSelected
+        );
+    }
+
+    #[test]
+    fn partial_worker_frame_never_becomes_a_complete_frame() {
+        let (reader, writer) = stream_socketpair().expect("worker transport");
+        set_nonblocking(reader.as_raw_fd()).expect("nonblocking reader");
+        let fragment = &Frame::request(OP_EXECUTE, 3, 9, u64::MAX).encode()[..17];
+        assert_eq!(
+            unsafe { libc::write(writer.as_raw_fd(), fragment.as_ptr().cast(), fragment.len()) },
+            fragment.len() as isize
+        );
+        let mut header = [0_u8; FRAME_SIZE];
+        let received = read_worker_chunk(reader.as_raw_fd(), &mut header).expect("fragment");
+        assert_eq!(received, fragment.len());
+        assert!(Frame::decode(&header[..received], WORKER_MAGIC).is_err());
+        drop(writer);
+        assert_eq!(
+            read_worker_chunk(reader.as_raw_fd(), &mut header[received..]).unwrap(),
+            0
+        );
+    }
 }

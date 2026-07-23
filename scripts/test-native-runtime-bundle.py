@@ -73,6 +73,28 @@ class NativeRuntimeBundleTest(unittest.TestCase):
             self.assertIn(product, build)
             self.assertIn(product, doctor)
 
+    def test_linked_hostile_custody_product_is_a_cargo_gate(self):
+        cargo = (ROOT / "Cargo.toml").read_text()
+        hostile = (ROOT / "tests/native_generation_custody_hostile.rs").read_text()
+        self.assertIn('name = "native-generation-custody-hostile"', cargo)
+        self.assertIn("external_broker::run_from_inherited_control", hostile)
+        self.assertIn("generation_supervisor::run_from_inherited_control", hostile)
+
+        broker = (ROOT / "src/external_broker.rs").read_text()
+        supervisor = (ROOT / "src/generation_supervisor.rs").read_text()
+        for proof in [
+            "arm_wait_is_bounded_and_keeps_exact_child_custody",
+            "indeterminate_and_failed_persistence_retain_generation_custody",
+            "zombie_router_skips_other_generation_and_finds_exact_owner",
+        ]:
+            self.assertIn(proof, broker)
+        for proof in [
+            "partial_worker_frame_never_becomes_a_complete_frame",
+            "owner_loss_and_cancel_win_over_simultaneous_worker_readiness",
+            "cancellation_refusal_before_selection_is_affine_retaining",
+        ]:
+            self.assertIn(proof, supervisor)
+
 
 if __name__ == "__main__":
     unittest.main()

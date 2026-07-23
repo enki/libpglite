@@ -133,6 +133,13 @@ impl Frame {
         response
     }
 
+    pub fn retaining(request: Self, domain: u16, code: u32) -> Self {
+        let mut response = Self::response(request, DISPOSITION_RETAINING);
+        response.fault_domain = domain;
+        response.fault_code = code;
+        response
+    }
+
     pub fn indeterminate(request: Self, code: u32) -> Self {
         let mut response = Self::response(request, DISPOSITION_INDETERMINATE);
         response.flags |= FLAG_TERMINAL;
@@ -560,53 +567,59 @@ pub fn exec_with_control(executable: &Path, control: RawFd) -> io::Result<()> {
     Err(io::Error::last_os_error())
 }
 
+#[cfg(target_os = "linux")]
 pub fn fork_exec_with_control(executable: &Path, control: RawFd) -> io::Result<OwnedFd> {
     let executable = CString::new(executable.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let argument = executable.clone();
-    let argv = [argument.as_ptr().cast_mut(), ptr::null_mut()];
+    let argv = [executable.as_ptr(), ptr::null()];
     let environment = CString::new("LIBPGLITE_EXTERNAL_OWNER=1").unwrap();
-    let envp = [environment.as_ptr().cast_mut(), ptr::null_mut()];
-    let mut actions = MaybeUninit::<libc::posix_spawn_file_actions_t>::uninit();
-    let status = unsafe { libc::posix_spawn_file_actions_init(actions.as_mut_ptr()) };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status));
+    let envp = [environment.as_ptr(), ptr::null()];
+    let mut pidfd: libc::c_int = -1;
+    let mut arguments: libc::clone_args = unsafe { mem::zeroed() };
+    arguments.flags = libc::CLONE_PIDFD as u64;
+    arguments.pidfd = (&mut pidfd as *mut libc::c_int) as u64;
+    arguments.exit_signal = libc::SIGCHLD as u64;
+    let child = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &mut arguments,
+            mem::size_of::<libc::clone_args>(),
+        ) as libc::pid_t
+    };
+    if child < 0 {
+        return Err(io::Error::last_os_error());
     }
-    let mut actions = unsafe { actions.assume_init() };
-    let result = (|| {
-        let status = unsafe {
-            libc::posix_spawn_file_actions_adddup2(&mut actions, control, INHERITED_CONTROL_FD)
-        };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status));
+    if child == 0 {
+        if control != INHERITED_CONTROL_FD
+            && unsafe { libc::dup3(control, INHERITED_CONTROL_FD, 0) } < 0
+        {
+            unsafe { libc::_exit(126) }
         }
-        if control != INHERITED_CONTROL_FD {
-            let status = unsafe { libc::posix_spawn_file_actions_addclose(&mut actions, control) };
-            if status != 0 {
-                return Err(io::Error::from_raw_os_error(status));
-            }
+        unsafe {
+            libc::fcntl(INHERITED_CONTROL_FD, libc::F_SETFD, 0);
+            libc::syscall(libc::SYS_close_range, 4_u32, u32::MAX, 0_u32);
+            libc::execve(executable.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            libc::_exit(126);
         }
-        let mut pid = 0;
-        let status = unsafe {
-            libc::posix_spawn(
-                &mut pid,
-                executable.as_ptr(),
-                &actions,
-                ptr::null(),
-                argv.as_ptr(),
-                envp.as_ptr(),
-            )
-        };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status));
-        }
-        open_pidfd(pid)
-    })();
-    unsafe {
-        libc::posix_spawn_file_actions_destroy(&mut actions);
     }
-    let pidfd = result?;
-    Ok(pidfd)
+    if pidfd < 0 {
+        // CLONE_PIDFD makes this impossible on a successful clone3.  Retire
+        // the exact just-returned child before reporting the invariant fault.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, ptr::null_mut(), 0);
+        }
+        return Err(io::Error::other("clone3 omitted child pidfd"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(pidfd) })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn fork_exec_with_control(_executable: &Path, _control: RawFd) -> io::Result<OwnedFd> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "external native owners require atomic Linux pidfd creation",
+    ))
 }
 
 pub fn validate_directory_fd(fd: RawFd) -> io::Result<()> {

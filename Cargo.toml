@@ -39,6 +39,10 @@ path = "src/bin/libpglite-native-broker.rs"
 name = "libpglite-native-generation-supervisor"
 path = "src/bin/libpglite-native-generation-supervisor.rs"
 
+[[test]]
+name = "native-generation-custody-hostile"
+path = "tests/native_generation_custody_hostile.rs"
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
