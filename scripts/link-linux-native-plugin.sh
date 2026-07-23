@@ -113,6 +113,7 @@ version_script="$out_dir/libpglite-plugin-native.final.exports"
   echo "        libpglite_plugin_runtime_destroy;"
   echo "        libpglite_plugin_runtime_exec_protocol_raw;"
   echo "        libpglite_plugin_runtime_shutdown;"
+  echo "        libpglite_plugin_runtime_take_backend_output;"
   printf '%s\n' "${backend_exports[@]}" | LC_ALL=C sort -u | sed 's/^/        /; s/$/;/'
   echo "    local:"
   echo "        *;"
