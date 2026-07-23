@@ -25,10 +25,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(libpglite_native_link_pglite)]
 use std::ptr;
+#[cfg(any(test, libpglite_native_link_pglite))]
+use std::sync::Mutex;
 #[cfg(libpglite_native_link_pglite)]
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::OnceLock;
 #[cfg(libpglite_native_link_pglite)]
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use libpglite::{
     PgliteBackendOutputLedger, PgliteConfig, PgliteError, PgliteResult, PgliteRuntime,
@@ -103,7 +105,19 @@ pub struct NativePgliteRuntime {
     transport: Box<NativeTransport>,
     #[cfg(libpglite_native_link_pglite)]
     backend_output: PgliteBackendOutputLedger,
+    #[cfg(libpglite_native_link_pglite)]
+    lifecycle: NativeRuntimeLifecycle,
+    #[cfg(not(libpglite_native_link_pglite))]
     shutdown: bool,
+}
+
+#[cfg(libpglite_native_link_pglite)]
+#[derive(Debug)]
+enum NativeRuntimeLifecycle {
+    Starting,
+    Active(NativeActivePermit<'static>),
+    Retired(NativeRetirementReceipt),
+    Indeterminate,
 }
 
 #[cfg(libpglite_native_link_pglite)]
@@ -131,8 +145,6 @@ impl NativeTransport {
 #[cfg(libpglite_native_link_pglite)]
 static ACTIVE_TRANSPORT: AtomicPtr<NativeTransport> = AtomicPtr::new(ptr::null_mut());
 #[cfg(libpglite_native_link_pglite)]
-static NATIVE_BACKEND_START_ATTEMPTED: AtomicBool = AtomicBool::new(false);
-#[cfg(libpglite_native_link_pglite)]
 static NATIVE_STDIO_CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 impl PgliteRuntime for NativePgliteRuntime {
@@ -144,29 +156,43 @@ impl PgliteRuntime for NativePgliteRuntime {
             let postgres_prefix = postgres_prefix(&config)?;
             ensure_data_dir(&postgres_prefix, &config.data_dir)?;
             remove_stale_single_user_postmaster_pid(&config.data_dir)?;
-            claim_native_backend_start()?;
+            let mut start_plan = NativeStartPlan::prepare(&config, &postgres_prefix)?;
+            let start_guard = native_process_lifecycle()
+                .begin_start()
+                .map_err(|fault| fault.into_pglite_error())?;
 
             let mut runtime = Self {
                 config,
                 transport: Box::default(),
                 backend_output: PgliteBackendOutputLedger::empty(),
-                shutdown: false,
+                lifecycle: NativeRuntimeLifecycle::Starting,
             };
             ACTIVE_TRANSPORT.store(&mut *runtime.transport, Ordering::SeqCst);
             unsafe {
                 ffi::pgl_set_rw_cbs(Some(native_read), Some(native_write));
             }
-            if let Err(err) = runtime.with_backend_stdio_capture(
-                NativeBackendStdioPhase::Startup,
-                NativePgliteRuntime::start_postgres,
-            ) {
+            if let Err(err) = runtime
+                .with_backend_stdio_capture(NativeBackendStdioPhase::Startup, |runtime| {
+                    runtime.start_postgres(&mut start_plan)
+                })
+            {
                 ACTIVE_TRANSPORT.store(ptr::null_mut(), Ordering::SeqCst);
                 unsafe {
                     ffi::pgl_set_rw_cbs(None, None);
                     let _ = ffi::libpglite_native_pgl_set_active(0);
                 }
+                start_guard.indeterminate(NativeIndeterminateCause::StartupReturnedFault);
                 return Err(err);
             }
+            let active_permit = start_guard.activate().map_err(|fault| {
+                ACTIVE_TRANSPORT.store(ptr::null_mut(), Ordering::SeqCst);
+                unsafe {
+                    ffi::pgl_set_rw_cbs(None, None);
+                    let _ = ffi::libpglite_native_pgl_set_active(0);
+                }
+                fault.into_pglite_error()
+            })?;
+            runtime.lifecycle = NativeRuntimeLifecycle::Active(active_permit);
             Ok(runtime)
         }
         #[cfg(not(libpglite_native_link_pglite))]
@@ -179,6 +205,11 @@ impl PgliteRuntime for NativePgliteRuntime {
     }
 
     fn exec_protocol_raw(&mut self, message: &[u8]) -> PgliteResult<Vec<u8>> {
+        #[cfg(libpglite_native_link_pglite)]
+        if !matches!(self.lifecycle, NativeRuntimeLifecycle::Active(_)) {
+            return Err(PgliteError::RuntimeShutdown);
+        }
+        #[cfg(not(libpglite_native_link_pglite))]
         if self.shutdown {
             return Err(PgliteError::RuntimeShutdown);
         }
@@ -248,20 +279,18 @@ impl PgliteRuntime for NativePgliteRuntime {
     }
 
     fn shutdown(&mut self) -> PgliteResult<()> {
-        if self.shutdown {
-            return Ok(());
-        }
         #[cfg(libpglite_native_link_pglite)]
-        self.with_backend_stdio_capture(NativeBackendStdioPhase::Shutdown, |runtime| unsafe {
-            let _ = ffi::libpglite_native_pgl_set_active(0);
-            let status = ffi::libpglite_native_pgl_run_atexit_funcs();
-            ACTIVE_TRANSPORT.store(ptr::null_mut(), Ordering::SeqCst);
-            ffi::pgl_set_rw_cbs(None, None);
-            check_status(status, "pgl_run_atexit_funcs")?;
-            remove_current_single_user_postmaster_pid(&runtime.config.data_dir)
-        })?;
-        self.shutdown = true;
-        Ok(())
+        {
+            self.retire()
+        }
+        #[cfg(not(libpglite_native_link_pglite))]
+        {
+            if self.shutdown {
+                return Ok(());
+            }
+            self.shutdown = true;
+            Ok(())
+        }
     }
 
     fn take_backend_output(&mut self) -> PgliteBackendOutputLedger {
@@ -276,7 +305,126 @@ impl PgliteRuntime for NativePgliteRuntime {
     }
 }
 
+impl Drop for NativePgliteRuntime {
+    fn drop(&mut self) {
+        #[cfg(libpglite_native_link_pglite)]
+        {
+            let lifecycle =
+                std::mem::replace(&mut self.lifecycle, NativeRuntimeLifecycle::Indeterminate);
+            drop(lifecycle);
+        }
+    }
+}
+
 impl NativePgliteRuntime {
+    #[cfg(libpglite_native_link_pglite)]
+    fn retire(&mut self) -> PgliteResult<()> {
+        let lifecycle =
+            std::mem::replace(&mut self.lifecycle, NativeRuntimeLifecycle::Indeterminate);
+        let permit = match lifecycle {
+            NativeRuntimeLifecycle::Active(permit) => permit,
+            retired @ NativeRuntimeLifecycle::Retired(_) => {
+                self.lifecycle = retired;
+                return Ok(());
+            }
+            NativeRuntimeLifecycle::Starting | NativeRuntimeLifecycle::Indeterminate => {
+                return Err(PgliteError::RuntimeShutdown);
+            }
+        };
+
+        let stdio_guard = match native_stdio_capture_guard().lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return self.finish_retirement_fault(NativeRetirementFault::Retaining {
+                    permit,
+                    cause: NativeRetainingCause::StdioCaptureGuardPoisoned,
+                    source: PgliteError::shutdown("native backend stdio capture guard is poisoned"),
+                });
+            }
+        };
+        let lease = match NativeBackendStdioLease::begin(NativeBackendStdioPhase::Shutdown) {
+            Ok(lease) => lease,
+            Err(source) => {
+                drop(stdio_guard);
+                return self.finish_retirement_fault(NativeRetirementFault::Retaining {
+                    permit,
+                    cause: NativeRetainingCause::StdioCaptureSetupFailed,
+                    source,
+                });
+            }
+        };
+        let retirement_guard = match permit.begin_retirement() {
+            Ok(guard) => guard,
+            Err(fault) => {
+                drop(lease);
+                drop(stdio_guard);
+                return self.finish_retirement_fault(fault);
+            }
+        };
+
+        let result = self.retire_postgres();
+        let records = lease.finish();
+        drop(stdio_guard);
+        let result = match records {
+            Ok(records) => {
+                self.backend_output.extend(records);
+                result
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => match retirement_guard.retire() {
+                Ok(receipt) => {
+                    self.lifecycle = NativeRuntimeLifecycle::Retired(receipt);
+                    Ok(())
+                }
+                Err(fault) => self.finish_retirement_fault(fault),
+            },
+            Err(source) => {
+                retirement_guard.indeterminate(NativeIndeterminateCause::RetirementReturnedFault);
+                self.finish_retirement_fault(NativeRetirementFault::Indeterminate {
+                    cause: NativeIndeterminateCause::RetirementReturnedFault,
+                    source,
+                })
+            }
+        }
+    }
+
+    #[cfg(libpglite_native_link_pglite)]
+    fn finish_retirement_fault(
+        &mut self,
+        fault: NativeRetirementFault<'static>,
+    ) -> PgliteResult<()> {
+        match fault {
+            NativeRetirementFault::Retaining {
+                permit,
+                cause,
+                source,
+            } => {
+                let _ = cause;
+                self.lifecycle = NativeRuntimeLifecycle::Active(permit);
+                Err(source)
+            }
+            NativeRetirementFault::Indeterminate { cause, source } => {
+                let _ = cause;
+                self.lifecycle = NativeRuntimeLifecycle::Indeterminate;
+                Err(source)
+            }
+        }
+    }
+
+    #[cfg(libpglite_native_link_pglite)]
+    fn retire_postgres(&mut self) -> PgliteResult<()> {
+        unsafe {
+            let _ = ffi::libpglite_native_pgl_set_active(0);
+            let status = ffi::libpglite_native_pgl_run_atexit_funcs();
+            ACTIVE_TRANSPORT.store(ptr::null_mut(), Ordering::SeqCst);
+            ffi::pgl_set_rw_cbs(None, None);
+            check_status(status, "pgl_run_atexit_funcs")?;
+        }
+        remove_current_single_user_postmaster_pid(&self.config.data_dir)
+    }
+
     #[cfg(libpglite_native_link_pglite)]
     fn with_backend_stdio_capture<T>(
         &mut self,
@@ -294,11 +442,44 @@ impl NativePgliteRuntime {
     }
 
     #[cfg(libpglite_native_link_pglite)]
-    fn start_postgres(&mut self) -> PgliteResult<()> {
-        let user = CString::new(self.config.user.as_str())
+    fn start_postgres(&mut self, plan: &mut NativeStartPlan) -> PgliteResult<()> {
+        check_status(
+            unsafe { ffi::libpglite_native_pgl_set_active(1) },
+            "pgl_setPGliteActive",
+        )?;
+        let status = unsafe {
+            ffi::libpglite_native_postgres_single_user_main(
+                plan.argv.len() as i32,
+                plan.argv.as_mut_ptr(),
+                plan.user.as_ptr(),
+            )
+        };
+        if status != PGLITE_EXIT_ALIVE {
+            return Err(PgliteError::initialize(format!(
+                "PostgresSingleUserMain exited with status {status}, expected {PGLITE_EXIT_ALIVE}"
+            )));
+        }
+        check_status(
+            unsafe { ffi::libpglite_native_pgl_start_pglite() },
+            "pgl_startPGlite",
+        )
+    }
+}
+
+#[cfg(libpglite_native_link_pglite)]
+struct NativeStartPlan {
+    user: CString,
+    _args: Vec<CString>,
+    argv: Vec<*mut std::ffi::c_char>,
+}
+
+#[cfg(libpglite_native_link_pglite)]
+impl NativeStartPlan {
+    fn prepare(config: &PgliteConfig, postgres_prefix: &Path) -> PgliteResult<Self> {
+        let user = CString::new(config.user.as_str())
             .map_err(|_| PgliteError::initialize("database user contains a NUL byte"))?;
-        let data_dir = self.config.data_dir.to_string_lossy().into_owned();
-        let postgres = postgres_prefix(&self.config)?
+        let data_dir = config.data_dir.to_string_lossy().into_owned();
+        let postgres = postgres_prefix
             .join("bin")
             .join("postgres")
             .to_string_lossy()
@@ -323,9 +504,9 @@ impl NativePgliteRuntime {
             "max_parallel_workers_per_gather=0",
             "-D",
             data_dir.as_str(),
-            self.config.database.as_str(),
+            config.database.as_str(),
         ];
-        let c_args = args
+        let args = args
             .iter()
             .map(|arg| {
                 CString::new(*arg).map_err(|_| {
@@ -333,45 +514,428 @@ impl NativePgliteRuntime {
                 })
             })
             .collect::<PgliteResult<Vec<_>>>()?;
-        let mut argv = c_args
+        let argv = args
             .iter()
             .map(|arg| arg.as_ptr().cast_mut())
             .collect::<Vec<_>>();
+        Ok(Self {
+            user,
+            _args: args,
+            argv,
+        })
+    }
+}
 
-        check_status(
-            unsafe { ffi::libpglite_native_pgl_set_active(1) },
-            "pgl_setPGliteActive",
-        )?;
-        let status = unsafe {
-            ffi::libpglite_native_postgres_single_user_main(
-                argv.len() as i32,
-                argv.as_mut_ptr(),
-                user.as_ptr(),
-            )
-        };
-        if status != PGLITE_EXIT_ALIVE {
-            return Err(PgliteError::initialize(format!(
-                "PostgresSingleUserMain exited with status {status}, expected {PGLITE_EXIT_ALIVE}"
-            )));
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+struct NativeLifecycleOwner {
+    state: Mutex<NativeLifecycleState>,
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl NativeLifecycleOwner {
+    const fn fresh() -> Self {
+        Self {
+            state: Mutex::new(NativeLifecycleState::Fresh),
         }
-        check_status(
-            unsafe { ffi::libpglite_native_pgl_start_pglite() },
-            "pgl_startPGlite",
-        )
+    }
+
+    fn begin_start(&self) -> Result<NativeStartGuard<'_>, NativeStartAdmissionFault> {
+        let mut state = self.lock_state_for_start()?;
+        match &*state {
+            NativeLifecycleState::Fresh => {
+                *state = NativeLifecycleState::Starting;
+                Ok(NativeStartGuard {
+                    owner: self,
+                    armed: true,
+                })
+            }
+            NativeLifecycleState::Indeterminate(indeterminate) => {
+                Err(NativeStartAdmissionFault::Indeterminate(*indeterminate))
+            }
+            other => Err(NativeStartAdmissionFault::AlreadyAdmitted(other.phase())),
+        }
+    }
+
+    fn lock_state_for_start(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, NativeLifecycleState>, NativeStartAdmissionFault> {
+        match self.state.lock() {
+            Ok(state) => Ok(state),
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                let indeterminate = NativeIndeterminate {
+                    phase: state.phase(),
+                    cause: NativeIndeterminateCause::LifecycleLockPoisoned,
+                };
+                *state = NativeLifecycleState::Indeterminate(indeterminate);
+                Err(NativeStartAdmissionFault::Indeterminate(indeterminate))
+            }
+        }
+    }
+
+    fn activate(&self) -> Result<(), NativeStartAdmissionFault> {
+        let mut state = self.lock_state_for_start()?;
+        if matches!(*state, NativeLifecycleState::Starting) {
+            *state = NativeLifecycleState::Active;
+            Ok(())
+        } else {
+            let indeterminate = NativeIndeterminate {
+                phase: state.phase(),
+                cause: NativeIndeterminateCause::LifecycleInvariantLost,
+            };
+            *state = NativeLifecycleState::Indeterminate(indeterminate);
+            Err(NativeStartAdmissionFault::Indeterminate(indeterminate))
+        }
+    }
+
+    fn begin_retirement(&self) -> Result<(), NativeRetirementTransitionFault> {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                let indeterminate = NativeIndeterminate {
+                    phase: state.phase(),
+                    cause: NativeIndeterminateCause::LifecycleLockPoisoned,
+                };
+                *state = NativeLifecycleState::Indeterminate(indeterminate);
+                return Err(NativeRetirementTransitionFault::Indeterminate(
+                    indeterminate,
+                ));
+            }
+        };
+        if matches!(*state, NativeLifecycleState::Active) {
+            *state = NativeLifecycleState::Retiring;
+            Ok(())
+        } else {
+            let indeterminate = NativeIndeterminate {
+                phase: state.phase(),
+                cause: NativeIndeterminateCause::LifecycleInvariantLost,
+            };
+            *state = NativeLifecycleState::Indeterminate(indeterminate);
+            Err(NativeRetirementTransitionFault::Indeterminate(
+                indeterminate,
+            ))
+        }
+    }
+
+    fn retire(&self) -> Result<NativeRetirementReceipt, NativeIndeterminate> {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                let indeterminate = NativeIndeterminate {
+                    phase: state.phase(),
+                    cause: NativeIndeterminateCause::LifecycleLockPoisoned,
+                };
+                *state = NativeLifecycleState::Indeterminate(indeterminate);
+                return Err(indeterminate);
+            }
+        };
+        if matches!(*state, NativeLifecycleState::Retiring) {
+            *state = NativeLifecycleState::Retired(NativeRetirementReceipt::sealed());
+            Ok(NativeRetirementReceipt::sealed())
+        } else {
+            let indeterminate = NativeIndeterminate {
+                phase: state.phase(),
+                cause: NativeIndeterminateCause::LifecycleInvariantLost,
+            };
+            *state = NativeLifecycleState::Indeterminate(indeterminate);
+            Err(indeterminate)
+        }
+    }
+
+    fn indeterminate(&self, phase: NativeLifecyclePhase, cause: NativeIndeterminateCause) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = NativeLifecycleState::Indeterminate(NativeIndeterminate { phase, cause });
+    }
+
+    #[cfg(test)]
+    fn test_state(&self) -> NativeLifecycleTestState {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*state {
+            NativeLifecycleState::Fresh => NativeLifecycleTestState::Fresh,
+            NativeLifecycleState::Starting => NativeLifecycleTestState::Starting,
+            NativeLifecycleState::Active => NativeLifecycleTestState::Active,
+            NativeLifecycleState::Retiring => NativeLifecycleTestState::Retiring,
+            NativeLifecycleState::Retired(_) => NativeLifecycleTestState::Retired,
+            NativeLifecycleState::Indeterminate(indeterminate) => {
+                NativeLifecycleTestState::Indeterminate(*indeterminate)
+            }
+        }
     }
 }
 
 #[cfg(libpglite_native_link_pglite)]
-fn claim_native_backend_start() -> PgliteResult<()> {
-    NATIVE_BACKEND_START_ATTEMPTED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .map(|_| ())
-        .map_err(|_| {
-            PgliteError::initialize(
-                "native PGlite currently supports only one backend startup per process; \
-                 deterministic same-process restart requires a future PostgreSQL global-state reset contract",
-            )
+fn native_process_lifecycle() -> &'static NativeLifecycleOwner {
+    static OWNER: OnceLock<NativeLifecycleOwner> = OnceLock::new();
+    OWNER.get_or_init(NativeLifecycleOwner::fresh)
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+enum NativeLifecycleState {
+    Fresh,
+    Starting,
+    Active,
+    Retiring,
+    Retired(NativeRetirementReceipt),
+    Indeterminate(NativeIndeterminate),
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl NativeLifecycleState {
+    fn phase(&self) -> NativeLifecyclePhase {
+        match self {
+            Self::Fresh => NativeLifecyclePhase::Fresh,
+            Self::Starting => NativeLifecyclePhase::Starting,
+            Self::Active => NativeLifecyclePhase::Active,
+            Self::Retiring => NativeLifecyclePhase::Retiring,
+            Self::Retired(_) => NativeLifecyclePhase::Retired,
+            Self::Indeterminate(indeterminate) => indeterminate.phase,
+        }
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeLifecyclePhase {
+    Fresh,
+    Starting,
+    Active,
+    Retiring,
+    Retired,
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeIndeterminate {
+    phase: NativeLifecyclePhase,
+    cause: NativeIndeterminateCause,
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeIndeterminateCause {
+    LifecycleLockPoisoned,
+    LifecycleInvariantLost,
+    StartupReturnedFault,
+    StartupUnwound,
+    ActiveRuntimeDropped,
+    RetirementReturnedFault,
+    RetirementUnwound,
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+enum NativeStartAdmissionFault {
+    AlreadyAdmitted(NativeLifecyclePhase),
+    Indeterminate(NativeIndeterminate),
+}
+
+#[cfg(libpglite_native_link_pglite)]
+impl NativeStartAdmissionFault {
+    fn into_pglite_error(self) -> PgliteError {
+        match self {
+            Self::AlreadyAdmitted(phase) => PgliteError::initialize(format!(
+                "native PGlite supports one backend startup per process; lifecycle is already {phase:?}"
+            )),
+            Self::Indeterminate(indeterminate) => PgliteError::initialize(format!(
+                "native PGlite lifecycle became indeterminate during {:?}: {:?}",
+                indeterminate.phase, indeterminate.cause
+            )),
+        }
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+struct NativeStartGuard<'owner> {
+    owner: &'owner NativeLifecycleOwner,
+    armed: bool,
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl<'owner> NativeStartGuard<'owner> {
+    fn activate(mut self) -> Result<NativeActivePermit<'owner>, NativeStartAdmissionFault> {
+        if let Err(fault) = self.owner.activate() {
+            self.armed = false;
+            return Err(fault);
+        }
+        self.armed = false;
+        Ok(NativeActivePermit {
+            owner: self.owner,
+            armed: true,
         })
+    }
+
+    fn indeterminate(mut self, cause: NativeIndeterminateCause) {
+        self.owner
+            .indeterminate(NativeLifecyclePhase::Starting, cause);
+        self.armed = false;
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl Drop for NativeStartGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.owner.indeterminate(
+                NativeLifecyclePhase::Starting,
+                NativeIndeterminateCause::StartupUnwound,
+            );
+        }
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+struct NativeActivePermit<'owner> {
+    owner: &'owner NativeLifecycleOwner,
+    armed: bool,
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl<'owner> NativeActivePermit<'owner> {
+    fn begin_retirement(
+        mut self,
+    ) -> Result<NativeRetirementGuard<'owner>, NativeRetirementFault<'owner>> {
+        match self.owner.begin_retirement() {
+            Ok(()) => {
+                self.armed = false;
+                Ok(NativeRetirementGuard {
+                    owner: self.owner,
+                    armed: true,
+                })
+            }
+            Err(NativeRetirementTransitionFault::Indeterminate(indeterminate)) => {
+                self.armed = false;
+                Err(NativeRetirementFault::Indeterminate {
+                    cause: indeterminate.cause,
+                    source: PgliteError::shutdown(format!(
+                        "native PGlite lifecycle became indeterminate during {:?}: {:?}",
+                        indeterminate.phase, indeterminate.cause
+                    )),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl Drop for NativeActivePermit<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.owner.indeterminate(
+                NativeLifecyclePhase::Active,
+                NativeIndeterminateCause::ActiveRuntimeDropped,
+            );
+        }
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+struct NativeRetirementGuard<'owner> {
+    owner: &'owner NativeLifecycleOwner,
+    armed: bool,
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl<'owner> NativeRetirementGuard<'owner> {
+    fn retire(mut self) -> Result<NativeRetirementReceipt, NativeRetirementFault<'owner>> {
+        match self.owner.retire() {
+            Ok(receipt) => {
+                self.armed = false;
+                Ok(receipt)
+            }
+            Err(indeterminate) => {
+                self.armed = false;
+                Err(NativeRetirementFault::Indeterminate {
+                    cause: indeterminate.cause,
+                    source: PgliteError::shutdown(format!(
+                        "native PGlite retirement commit became indeterminate during {:?}: {:?}",
+                        indeterminate.phase, indeterminate.cause
+                    )),
+                })
+            }
+        }
+    }
+
+    fn indeterminate(mut self, cause: NativeIndeterminateCause) {
+        self.owner
+            .indeterminate(NativeLifecyclePhase::Retiring, cause);
+        self.armed = false;
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl Drop for NativeRetirementGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.owner.indeterminate(
+                NativeLifecyclePhase::Retiring,
+                NativeIndeterminateCause::RetirementUnwound,
+            );
+        }
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+struct NativeRetirementReceipt {
+    _sealed: (),
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+impl NativeRetirementReceipt {
+    fn sealed() -> Self {
+        Self { _sealed: () }
+    }
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+enum NativeRetirementTransitionFault {
+    Indeterminate(NativeIndeterminate),
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeRetainingCause {
+    StdioCaptureGuardPoisoned,
+    StdioCaptureSetupFailed,
+}
+
+#[cfg(any(test, libpglite_native_link_pglite))]
+#[derive(Debug)]
+enum NativeRetirementFault<'owner> {
+    Retaining {
+        permit: NativeActivePermit<'owner>,
+        cause: NativeRetainingCause,
+        source: PgliteError,
+    },
+    Indeterminate {
+        cause: NativeIndeterminateCause,
+        source: PgliteError,
+    },
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeLifecycleTestState {
+    Fresh,
+    Starting,
+    Active,
+    Retiring,
+    Retired,
+    Indeterminate(NativeIndeterminate),
 }
 
 #[cfg(libpglite_native_link_pglite)]
@@ -861,6 +1425,12 @@ unsafe extern "C" fn native_write(buffer: *const c_void, length: usize) -> isize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use static_assertions::assert_not_impl_any;
+
+    assert_not_impl_any!(NativeStartGuard<'static>: Clone, Copy);
+    assert_not_impl_any!(NativeActivePermit<'static>: Clone, Copy);
+    assert_not_impl_any!(NativeRetirementGuard<'static>: Clone, Copy);
+    assert_not_impl_any!(NativeRetirementReceipt: Clone, Copy);
 
     fn unique_data_dir(label: &str) -> std::path::PathBuf {
         let timestamp = std::time::SystemTime::now()
@@ -886,6 +1456,223 @@ mod tests {
             format!("{first_line}\n{}\n0\n5432\n", data_dir.display()),
         )
         .expect("write postmaster.pid");
+    }
+
+    #[test]
+    fn lifecycle_admits_exactly_one_start() {
+        let owner = NativeLifecycleOwner::fresh();
+        let permit = owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .activate()
+            .expect("starting lifecycle activates");
+
+        assert!(matches!(
+            owner.begin_start(),
+            Err(NativeStartAdmissionFault::AlreadyAdmitted(
+                NativeLifecyclePhase::Active
+            ))
+        ));
+
+        drop(permit);
+    }
+
+    #[test]
+    fn retired_lifecycle_has_no_reset_or_reopen_transition() {
+        let owner = NativeLifecycleOwner::fresh();
+        let permit = owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .activate()
+            .expect("starting lifecycle activates");
+        let _receipt = permit
+            .begin_retirement()
+            .expect("active permit begins retirement")
+            .retire()
+            .expect("retirement commits");
+
+        assert_eq!(owner.test_state(), NativeLifecycleTestState::Retired);
+        assert!(matches!(
+            owner.begin_start(),
+            Err(NativeStartAdmissionFault::AlreadyAdmitted(
+                NativeLifecyclePhase::Retired
+            ))
+        ));
+    }
+
+    #[test]
+    fn startup_failure_is_typed_indeterminate() {
+        let owner = NativeLifecycleOwner::fresh();
+        owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .indeterminate(NativeIndeterminateCause::StartupReturnedFault);
+
+        assert_eq!(
+            owner.test_state(),
+            NativeLifecycleTestState::Indeterminate(NativeIndeterminate {
+                phase: NativeLifecyclePhase::Starting,
+                cause: NativeIndeterminateCause::StartupReturnedFault,
+            })
+        );
+        assert!(matches!(
+            owner.begin_start(),
+            Err(NativeStartAdmissionFault::Indeterminate(
+                NativeIndeterminate {
+                    phase: NativeLifecyclePhase::Starting,
+                    cause: NativeIndeterminateCause::StartupReturnedFault,
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn retirement_is_committed_exactly_once() {
+        let owner = NativeLifecycleOwner::fresh();
+        let permit = owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .activate()
+            .expect("starting lifecycle activates");
+        let retirement = permit
+            .begin_retirement()
+            .expect("active permit begins retirement");
+
+        assert_eq!(owner.test_state(), NativeLifecycleTestState::Retiring);
+        let _receipt = retirement.retire().expect("retirement commits");
+        assert_eq!(owner.test_state(), NativeLifecycleTestState::Retired);
+
+        assert_eq!(owner.test_state(), NativeLifecycleTestState::Retired);
+    }
+
+    #[test]
+    fn retirement_faults_preserve_typed_custody_classification() {
+        let retaining_owner = NativeLifecycleOwner::fresh();
+        let permit = retaining_owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .activate()
+            .expect("starting lifecycle activates");
+        let fault = NativeRetirementFault::Retaining {
+            permit,
+            cause: NativeRetainingCause::StdioCaptureSetupFailed,
+            source: PgliteError::shutdown("fixture capture setup fault"),
+        };
+        match fault {
+            NativeRetirementFault::Retaining {
+                permit,
+                cause,
+                source,
+            } => {
+                assert_eq!(cause, NativeRetainingCause::StdioCaptureSetupFailed);
+                assert!(source.to_string().contains("fixture capture setup fault"));
+                assert_ne!(NativeRetainingCause::StdioCaptureGuardPoisoned, cause);
+                drop(permit);
+            }
+            NativeRetirementFault::Indeterminate { .. } => {
+                panic!("fixture retaining fault changed custody class")
+            }
+        }
+
+        let indeterminate_owner = NativeLifecycleOwner::fresh();
+        let permit = indeterminate_owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .activate()
+            .expect("starting lifecycle activates");
+        *indeterminate_owner
+            .state
+            .lock()
+            .expect("fixture lifecycle lock") = NativeLifecycleState::Retiring;
+        let fault = permit
+            .begin_retirement()
+            .expect_err("mismatched owner state is indeterminate");
+        match fault {
+            NativeRetirementFault::Indeterminate { cause, source } => {
+                assert_eq!(cause, NativeIndeterminateCause::LifecycleInvariantLost);
+                assert!(source.to_string().contains("indeterminate"));
+            }
+            NativeRetirementFault::Retaining { .. } => {
+                panic!("lost owner invariant cannot retain active authority")
+            }
+        }
+    }
+
+    #[test]
+    fn returned_retirement_fault_is_indeterminate() {
+        let owner = NativeLifecycleOwner::fresh();
+        let permit = owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .activate()
+            .expect("starting lifecycle activates");
+        permit
+            .begin_retirement()
+            .expect("active permit begins retirement")
+            .indeterminate(NativeIndeterminateCause::RetirementReturnedFault);
+
+        assert_eq!(
+            owner.test_state(),
+            NativeLifecycleTestState::Indeterminate(NativeIndeterminate {
+                phase: NativeLifecyclePhase::Retiring,
+                cause: NativeIndeterminateCause::RetirementReturnedFault,
+            })
+        );
+    }
+
+    #[test]
+    fn unwind_and_active_permit_drop_never_record_retirement_success() {
+        let startup_owner = NativeLifecycleOwner::fresh();
+        let startup_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = startup_owner
+                .begin_start()
+                .expect("fresh lifecycle admits startup");
+            panic!("startup fixture panic");
+        }));
+        assert!(startup_unwind.is_err());
+        assert_eq!(
+            startup_owner.test_state(),
+            NativeLifecycleTestState::Indeterminate(NativeIndeterminate {
+                phase: NativeLifecyclePhase::Starting,
+                cause: NativeIndeterminateCause::StartupUnwound,
+            })
+        );
+
+        let active_owner = NativeLifecycleOwner::fresh();
+        let permit = active_owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .activate()
+            .expect("starting lifecycle activates");
+        drop(permit);
+        assert_eq!(
+            active_owner.test_state(),
+            NativeLifecycleTestState::Indeterminate(NativeIndeterminate {
+                phase: NativeLifecyclePhase::Active,
+                cause: NativeIndeterminateCause::ActiveRuntimeDropped,
+            })
+        );
+
+        let retirement_owner = NativeLifecycleOwner::fresh();
+        let permit = retirement_owner
+            .begin_start()
+            .expect("fresh lifecycle admits startup")
+            .activate()
+            .expect("starting lifecycle activates");
+        let retirement_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = permit
+                .begin_retirement()
+                .expect("active permit begins retirement");
+            panic!("retirement fixture panic");
+        }));
+        assert!(retirement_unwind.is_err());
+        assert_eq!(
+            retirement_owner.test_state(),
+            NativeLifecycleTestState::Indeterminate(NativeIndeterminate {
+                phase: NativeLifecyclePhase::Retiring,
+                cause: NativeIndeterminateCause::RetirementUnwound,
+            })
+        );
     }
 
     #[test]
