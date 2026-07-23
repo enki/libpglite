@@ -376,15 +376,66 @@ the bitwise-identical handle with bounded backoff; `RETIRED` and
 cancellation attempt is bounded while Retaining work remains durably owned and
 retried rather than dropped.
 
-Process death is an independent containment path. Before `OPEN` can return
-`STARTED`, the shared-library owner must install the parent-liveness write end
-in session custody and the worker must admit a dedicated monitor on fd `4`.
-The monitor marks fd `4` `FD_CLOEXEC`, so backend children cannot inherit it.
-Host death closes the write end; the monitor observes EOF without acquiring an
-engine or framing lock, kills the dedicated process group, and exits. Linux
-additionally installs and race-checks `PR_SET_PDEATHSIG(SIGKILL)`.
-Parent-liveness containment does not depend on Rust Drop, the request stream,
-worker responsiveness, or disposition release.
+### Survivable Native Parent-Death Sentry
+
+Process death is an independent containment path owned by a minimal sentry
+process outside the target worker's process group. The shared library creates
+the worker pipes, an `O_CLOEXEC` parent-liveness pipe, and a `SOCK_CLOEXEC`
+sentry control/receipt channel, then launches the exact packaged worker
+executable in private sentry mode. The sentry receives the liveness read end as
+fd `4` and the control channel as fd `5`; `dup2` admission clears close-on-exec
+only for that sentry exec. On entry, the sentry immediately sets `FD_CLOEXEC`
+on fd `4` and fd `5` before any fork or target exec.
+
+The sentry, not the dying host and not an in-group worker thread, spawns the
+engine worker as leader of a new dedicated process group. It closes fd `4` and
+fd `5` in the target child before target exec, so neither the engine worker nor
+any backend descendant can inherit the liveness or sentry-control endpoints.
+The liveness write end remains `FD_CLOEXEC` and is owned only by exact
+shared-library session custody. No forked child, unrelated host exec, target
+worker, or backend descendant retains a duplicate that could suppress EOF.
+On Linux the sentry installs `PR_SET_CHILD_SUBREAPER` before spawning the target
+so an orphaned backend descendant is reparented to the still-live sentry and can
+be reaped as part of group closeout.
+
+The sentry returns an armed receipt only after the target process group exists,
+the target endpoints are closed in the sentry, and its own liveness/control fds
+are sealed. `OPEN` cannot be sent and `STARTED` cannot be returned before that
+receipt. If setup fails earlier, the sentry contains the not-yet-admitted target
+group before reporting failure.
+
+On parent-liveness EOF, the sentry remains outside the target group and performs
+`kill(-pgid, SIGKILL)`. It reaps the target group leader and, on Linux, reaps
+reparented group descendants before repeatedly probing `kill(-pgid, 0)` until
+`ESRCH` proves process-group absence. It remains live and retains the exact pgid
+and child custody until that proof completes; it never exits merely because the
+leader exited or was reaped. A leader-only `kill(pid, SIGKILL)`, any
+`PR_SET_PDEATHSIG(SIGKILL)` lifecycle shortcut, or leader `waitpid` success is
+forbidden as parent-death containment because each can leave a descendant alive
+in the group.
+
+On orderly retirement, the same sentry reaps the leader, proves group absence,
+and returns one sealed receipt over fd `5`; the shared-library owner consumes
+that receipt with its request/response/stderr terminal facts before setting the
+seven C retirement proof bits. On host death there is no receipt consumer, so
+the sentry exits only after the same group-absence proof. Parent-death
+containment does not depend on Rust Drop, the request stream, worker
+responsiveness, engine locks, or disposition release.
+
+This sentry is private native containment, not part of the C ABI or portable
+worker-frame semantics. It adds no ABI field, flag, callback, selector, or
+descriptor. A future isolated WebAssembly worker must provide equivalent
+whole-isolate terminal containment through its own owner mechanism; it does not
+inherit Unix fd, pid, pgid, signal, fork, or sentry requirements.
+
+The first parent-death source action in the recorded owner-move bucket is in
+`native/src/session.rs`: create private `NativeParentDeathSentryCustody` and the
+finite `spawn_sentry_and_admit_target_group` operation, then move Start onto
+that operation. The custody owns the sentry child, liveness write end, fd `5`
+control channel, target-group identity, and sealed armed/terminal receipts as
+one non-`Clone` product. No direct engine-worker spawn may remain beside it. The
+next edit adds the sentry entry to `libpglite-native-worker`; engine admission
+stays unreachable until the armed receipt is consumed.
 
 ### Frozen Worker Protocol
 
@@ -413,10 +464,11 @@ no Cancel frame. Cancellation belongs to the supervisor and uses process-group
 termination so it remains effective when the worker is deadlocked, malformed,
 or no longer reading stdin.
 
-Worker fd `0` is the request stream, fd `1` the response stream, fd `2` bounded
-diagnostics, fd `3` the duplicated data-directory fd, and fd `4` the
-parent-liveness read end. The shared-library owner retains the liveness write
-end in exact custody.
+Engine-worker fd `0` is the request stream, fd `1` the response stream, fd `2`
+bounded diagnostics, and fd `3` the duplicated data-directory fd. Fds `4` and
+`5` are closed before engine-worker exec. They belong only to the out-of-group
+native sentry described above; they never enter worker framing or backend
+execution.
 
 `OPEN` admits the plugin-minted generation. `EXECUTE` carries exactly one opaque
 PostgreSQL protocol byte sequence. The first successful execute must contain an
@@ -522,6 +574,10 @@ scripts, and observations are not patched before the owner move.
 - Worker tests cover malformed, oversize, truncated, stale-generation, and
   replayed-correlation frames, stdout purity, response echo, parent-liveness
   EOF, and host-crash process-group containment.
+- Retained Linux hostile coverage kills a simulated host after its target-group
+  leader has exited while a TERM-resistant descendant remains. The out-of-group
+  subreaper sentry must issue `kill(-pgid, SIGKILL)`, reap reparented children,
+  and prove `kill(-pgid, 0) == ESRCH`; leader death alone must not satisfy it.
 - Release tests cover null, copied, double, zero, unknown, and foreign tokens
   without abort or double free.
 - Retirement tests prove group absence independently of leader reap and require
