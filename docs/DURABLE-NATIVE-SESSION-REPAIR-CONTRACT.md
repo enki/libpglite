@@ -124,8 +124,10 @@ Wasm code or backend-selection surface.
 
 ## Correction Delta Contract
 
-- Bucket: `POSITIVE`, complete native process-group containment and production
-  worker/ABI-v3 admission.
+- Bucket: `POSITIVE`, complete native process-group/session containment and the
+  stale shared-library release-surface hard cut. Worker executable linking and
+  the six-symbol ABI-v3 implementation remain unadmitted under the `NO-EDIT`
+  below.
 - First source edit: make process-group absence, independently of leader reap,
   a required fact before `NativeRetiredSession` or
   `NativeChildContainment` can be constructed.
