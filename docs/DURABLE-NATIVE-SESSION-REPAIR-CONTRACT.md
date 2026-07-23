@@ -112,12 +112,15 @@ Independent topology review: approved by the frozen lifecycle-law review in
 
 ## ABI Cut
 
-The release path admits ABI v3 only. It uses one generated inventory and opaque
-owner handles. ABI v2 raw buffer/status ownership and its shutdown/destroy/
-output-drain symbol family are deleted rather than retained behind errors or
-aliases. Future Wasm compatibility means only that a future isolated worker may
-implement this same private algebra after providing its own hostile evidence;
-this repair adds no Wasm code or backend-selection surface.
+The only future release path admitted by contract is ABI v3. The source tree
+currently packages its single symbol inventory but does not link or publish a
+worker or ABI artifact: signatures, typed envelopes, allocation custody, and
+worker transport remain unadmitted until the ABI arbitration is frozen. ABI v2
+raw buffer/status ownership and its shutdown/destroy/output-drain symbol family
+are deleted rather than retained behind errors or aliases. Future Wasm
+compatibility means only that a future isolated worker may implement this same
+private algebra after providing its own hostile evidence; this repair adds no
+Wasm code or backend-selection surface.
 
 ## Correction Delta Contract
 
@@ -126,16 +129,17 @@ this repair adds no Wasm code or backend-selection surface.
 - First source edit: make process-group absence, independently of leader reap,
   a required fact before `NativeRetiredSession` or
   `NativeChildContainment` can be constructed.
-- Owner boundary: `NativeSessionOwner`, `NativeSessionSupervisor`, and the
-  owned `libpglite-native-worker` executable remain the sole lifecycle SCC.
+- Owner boundary: implemented custody ends at `NativeSessionOwner` and
+  `NativeSessionSupervisor`; `libpglite-native-worker` and ABI linking remain
+  unadmitted until the frozen signature/transport contract exists.
 - Selected input: the exact `NativeProcessCustody`, including its child handle,
   dedicated process-group identity, output driver, pipes, and retry control.
 - Output product/state: `Retired` only after leader reap plus process-group
   absence plus driver/channel/EOF proof; otherwise exact custody remains with
   `Indeterminate` supervision and automatic retry.
-- Final observation owner: the supervisor containment record or consuming
-  ABI-v3 disposition; neither exposes a pid, group, driver, output part, or
-  reconstructible lifecycle selector.
+- Final observation owner: the private retired or supervisor containment
+  record; neither exposes a pid, group, driver, output part, or reconstructible
+  lifecycle selector.
 - One-shot proof: group probing and escalation mutate only the same custody;
   no handle, disposition, or retry input is cloned or reconstructed.
 - Existing typed fault: group-probe and deadline failures settle through the
@@ -169,3 +173,31 @@ NO-EDIT:
   pointer/buffer/status signature would recreate the forbidden raw ABI;
   exporting no-op symbols or a global singleton would not produce the frozen
   affine session transition.
+
+## Bounded Output Delta
+
+- Bucket: `POSITIVE`, bounded process-output custody inside the existing
+  `NativeSessionOwner` lifecycle SCC.
+- First source edit: replace direct `Vec<u8>` extension in
+  `NativeCapturedOutput` with a per-stream finite capture operation that drains
+  all bytes, retains at most the owner limit, and records exact overflow.
+- Owner boundary: the private output driver observes stdout/stderr bytes and
+  settles overflow as `NativeDriverFault::OutputLimitExceeded`.
+- Selected input: each byte chunk read from the exact child stdout or stderr
+  pipe while the same driver owns that pipe.
+- Output product/state: bounded captured prefix plus exact truncated-byte count
+  and EOF/read-fault state; any overflow makes retirement `Indeterminate` and
+  remains in supervisor containment.
+- Final observation owner: private driver settlement; no public output drain or
+  truncation selector is introduced.
+- One-shot proof: the driver alone mutates both per-stream captures and moves
+  the final bounded values into the sole terminal disposition.
+- Existing typed fault: `NativeDriverFault`; output overflow adds a closed
+  driver-fault variant rather than a status string, fallback, or successful
+  partial receipt.
+- Forbidden old shape removed: unbounded `Vec::extend_from_slice` accumulation
+  from child pipes and stale `.so`/`.dylib` release/resolver products.
+- First stale caller: public `release` module and `tests/release.rs`.
+- Tripwire terms: `NativePluginAsset`, `NativePluginResolver`,
+  `BundledNativePluginResolver`, `liblibpglite_plugin_native`, `.dylib`, `.so`,
+  and `package-native-plugin-release` outside historical ADRs.

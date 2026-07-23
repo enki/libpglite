@@ -1,8 +1,8 @@
-//! Hostable PGlite embedding facade.
+//! Supervised native PGlite session ownership.
 //!
-//! This crate owns the stable Rust boundary for hosting PGlite through a
-//! replaceable native plugin. It deliberately does not expose raw Postgres,
-//! Emscripten, wasm2c, or generated PGlite symbols across its public API.
+//! This crate owns the Rust process-session lifecycle boundary. It deliberately
+//! does not expose process, driver, output, Postgres, Emscripten, wasm2c, or
+//! generated PGlite authority across its public API.
 
 use std::path::PathBuf;
 
@@ -11,8 +11,6 @@ use serde::Serialize;
 
 #[allow(dead_code)]
 mod native_session;
-
-pub mod release;
 
 pub type PgliteResult<T> = Result<T, PgliteError>;
 

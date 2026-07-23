@@ -2,20 +2,19 @@
 name = "libpglite"
 version = "0.1.0"
 edition = "2024"
-description = "Rust facade for hosting PGlite through a replaceable native plugin"
+description = "Rust ownership boundary for supervised native PGlite sessions"
 license = "Apache-2.0"
 repository = "https://github.com/enki/libpglite"
 homepage = "https://github.com/enki/libpglite"
 readme = "README.md"
-keywords = ["postgres", "pglite", "embedding", "ffi", "plugin"]
-categories = ["api-bindings", "database"]
+keywords = ["postgres", "pglite", "embedding", "process", "session"]
+categories = ["database"]
 include = [
     "/abi/**",
     "/Cargo.lock",
     "/Cargo.toml",
     "/LICENSE",
     "/README.md",
-    "/build.rs",
     "/src/**",
     "/tests/**",
 ]
@@ -31,8 +30,6 @@ doctest = false
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
 thiserror = "2"
 
 [dev-dependencies]

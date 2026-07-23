@@ -6,15 +6,17 @@ version="${1:-}"
 
 usage() {
   cat >&2 <<'USAGE'
-usage: scripts/preflight-native-plugin-release.sh <version>
+usage: scripts/preflight-native-session-release.sh <version>
 
-Verifies the current durable-session release boundary:
+Verifies the admitted durable-session source boundary:
 
-  - workspace tests
-  - the single ABI-v3 inventory
-  - a verified Cargo source package containing that inventory
+  - all retained script regressions and workspace tests
+  - process-session containment and bounded output custody
+  - deletion of the former dynamic shared-library product/resolver
+  - the single packaged ABI-v3 symbol inventory
+  - Cargo source-package verification
 
-Native worker linking and symbol verification are admitted only after the
+Native worker linking and symbol verification remain unadmitted until the
 ABI-v3 signatures and worker transport contract are frozen.
 USAGE
 }
@@ -48,8 +50,30 @@ if [[ "v${crate_version}" != "$release_version" ]]; then
   exit 1
 fi
 
+echo "==> preflight ${release_version}: retained script tests"
+python3 scripts/test-build-native-dependency-prefix.py
+python3 scripts/test-check-native-other-extension-build.py
+python3 scripts/test-describe-native-dependency-prefix.py
+python3 scripts/test-fetch-native-dependency-sources.py
+python3 scripts/test-inventory-native-pglite-extensions.py
+python3 scripts/test-materialize-native-pglite-other-extensions.py
+python3 scripts/test-native-patch-decisions.py
+python3 scripts/test-preflight-native-session-release.py
+python3 scripts/test-prepare-native-pglite-link.py
+python3 scripts/audit-adr-closure.py
+
 echo "==> preflight ${release_version}: workspace tests"
 cargo test --all-features --workspace
+
+echo "==> preflight ${release_version}: stale shared-library surface"
+stale_surface='Native''Plugin(Asset|Resolver|Source)|BundledNative''PluginResolver|ResolvedNative''Plugin|LIBPGLITE_''PLUGIN_PATH|liblibpglite_''plugin_native|package-native-''plugin-release|doctor-native-''plugin-package|link-linux-native-''plugin|dynamic-''loading|dynamic_''plugin'
+if rg -n "$stale_surface" \
+  Cargo.toml src tests README.md scripts docs/README.md \
+  --glob '!preflight-native-session-release.sh' \
+  --glob '!test-preflight-native-session-release.py'; then
+  echo "obsolete dynamic shared-library product or resolver remains" >&2
+  exit 1
+fi
 
 echo "==> preflight ${release_version}: ABI-v3 inventory"
 test "$(wc -l < abi/plugin-v3.symbols | tr -d ' ')" = "6"

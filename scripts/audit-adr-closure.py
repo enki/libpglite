@@ -7,7 +7,7 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DOCS = REPO_ROOT / "docs"
 README = DOCS / "README.md"
-PREFLIGHT = REPO_ROOT / "scripts" / "preflight-native-plugin-release.sh"
+PREFLIGHT = REPO_ROOT / "scripts" / "preflight-native-session-release.sh"
 
 
 def status(path: pathlib.Path) -> str | None:
@@ -82,7 +82,7 @@ def main() -> int:
     for path in sorted((REPO_ROOT / "scripts").glob("test-*.py")):
         rel = path.relative_to(REPO_ROOT).as_posix()
         if f"python3 {rel}" not in preflight:
-            errors.append(f"{rel} is not wired into scripts/preflight-native-plugin-release.sh")
+            errors.append(f"{rel} is not wired into scripts/preflight-native-session-release.sh")
 
     if errors:
         for error in errors:

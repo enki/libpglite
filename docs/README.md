@@ -1,7 +1,7 @@
 # libpglite Design Records
 
-This directory records the architecture needed to make PGlite consumable as a
-Rust-hosted native dynamic library.
+This directory retains the historical architecture records and the current
+durable native-session ownership contract.
 
 Done records:
 
@@ -28,10 +28,6 @@ Open records:
 
 None.
 
-Policy records:
-
-- `LINUX-RELEASE-POLICY.md`
-
 ## Closing Rules
 
 An ADR moves to `docs/done/` only when its acceptance criteria are enforced by
@@ -39,15 +35,16 @@ repo commands, not just described in text. The minimum evidence is:
 
 - implementation exists in the release path, not only in a local fixture
 - a focused regression test covers the behavior or failure mode
-- native preflight runs that test or an equivalent package-level doctor check
-- packaged diagnostics carry enough data to debug stale or partial artifacts
-- production packaging fails when the ADR's release contract is not satisfied
+- the current session preflight runs that test or an equivalent owner-level
+  check
+- the current source package carries the admitted ABI inventory
+- release verification rejects stale public runtime products
 
 `scripts/audit-adr-closure.py` keeps the bookkeeping honest: root ADR files must
 be `Status: Open`, done ADR files must be `Status: Done` with a `Closing
 Evidence` section, open ADRs must carry non-empty acceptance and remaining
 closure bullets, and this README must list every open and done record. Native
-preflight runs that audit before package work starts.
+session preflight runs that audit before source-package verification.
 
 Current closure frontier:
 
@@ -66,18 +63,13 @@ What is now closed:
 - ADR-0014 and ADR-0015 remain historical closing records for the deleted ABI v2
   runtime. The durable-session contract supersedes their detachable output and
   caller-owned driver surfaces.
-- ADR-0016 has moved to `docs/done/` after the package doctor self-test proved a
-  symlinked product host resolves its bundled plugin and Postgres prefix beside
-  the canonical real executable, while release tests cover Cargo `deps` parent
-  resolution and raw/canonical missing-plugin diagnostics.
-- ADR-0017 has moved to `docs/done/` after `stdin-sealed-startup.{json,log}`
-  became a required packaged conformance result, package doctor validates it,
-  and the extracted-package self-test proved native startup ignores a live
-  inherited stdin pipe.
+- ADR-0016 and ADR-0017 remain historical evidence for the deleted shared
+  library product. Their resolver, package doctor, and artifact surfaces are no
+  longer present in the current release path.
 - ADR-0018 remains the historical bundled-plugin record. ABI v3 no longer admits
   its host-side dynamic-runtime construction surface.
-- `scripts/preflight-linux-smolvm.sh 0.1.0` passed again on 2026-05-21 after
-  the final package doctor self-test was extended to run the high-level
-  `tokio-postgres` client from the extracted package.
+- `scripts/preflight-native-session-release.sh` now verifies the bounded
+  process-session owner, stale-surface deletion, retained regressions, and the
+  Cargo source package without claiming a worker/ABI binary exists.
 - Adding new process documents is not required unless a new substrate weakness
   is found or the runtime contract is intentionally widened.

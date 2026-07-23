@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 const NATIVE_WORKER_PROGRAM: &str = "libpglite-native-worker";
 const DRIVER_POLL: Duration = Duration::from_millis(10);
 const SUPERVISOR_ATTEMPT: Duration = Duration::from_millis(250);
+const MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 struct NativeSessionOwner;
@@ -305,7 +306,23 @@ impl NativeSessionOutput {
 #[derive(Debug, Default)]
 struct NativeCapturedOutput {
     bytes: Vec<u8>,
+    truncated_bytes: u64,
     read_fault: Option<io::Error>,
+}
+
+impl NativeCapturedOutput {
+    fn capture(&mut self, bytes: &[u8]) {
+        let remaining = MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM.saturating_sub(self.bytes.len());
+        let retained = remaining.min(bytes.len());
+        self.bytes.extend_from_slice(&bytes[..retained]);
+        self.truncated_bytes = self
+            .truncated_bytes
+            .saturating_add((bytes.len() - retained) as u64);
+    }
+
+    fn exceeded_limit(&self) -> bool {
+        self.truncated_bytes > 0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -455,6 +472,11 @@ enum NativeDriverFault {
     CompletionChannelClosed,
     DriverPanicked,
     OutputDidNotReachEof,
+    OutputLimitExceeded {
+        stdout_truncated_bytes: u64,
+        stderr_truncated_bytes: u64,
+        limit: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -943,6 +965,27 @@ fn settle_driver(
         driver.terminal_rx.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     );
+    let output_limit_fault = {
+        let output = driver
+            .output
+            .lock()
+            .unwrap_or_else(|fault| fault.into_inner());
+        let stdout_truncated_bytes = output
+            .stdout
+            .as_ref()
+            .map_or(0, |captured| captured.truncated_bytes);
+        let stderr_truncated_bytes = output
+            .stderr
+            .as_ref()
+            .map_or(0, |captured| captured.truncated_bytes);
+        (stdout_truncated_bytes > 0 || stderr_truncated_bytes > 0).then_some(
+            NativeDriverFault::OutputLimitExceeded {
+                stdout_truncated_bytes,
+                stderr_truncated_bytes,
+                limit: MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM,
+            },
+        )
+    };
     let terminal = match driver.reported_terminal {
         None => Err(if joined {
             NativeDriverFault::CompletionChannelClosed
@@ -954,6 +997,7 @@ fn settle_driver(
         Some(reported) if !reported.stdout_eof || !reported.stderr_eof => {
             Err(NativeDriverFault::OutputDidNotReachEof)
         }
+        Some(_) if output_limit_fault.is_some() => Err(output_limit_fault.expect("checked fault")),
         Some(reported) => Ok(NativeWorkerTerminal {
             stdout_eof: reported.stdout_eof,
             stderr_eof: reported.stderr_eof,
@@ -1068,7 +1112,7 @@ fn drain_available(
                     NativeOutputStream::Stderr => output.stderr.as_mut(),
                 }
                 .expect("driver output stream exists");
-                captured.bytes.extend_from_slice(&buffer[..length]);
+                captured.capture(&buffer[..length]);
             }
             Err(source) if source.kind() == io::ErrorKind::WouldBlock => {
                 return NativeDrainState::Pending;
@@ -1349,6 +1393,37 @@ mod tests {
                 return;
             }
             assert!(Instant::now() < deadline, "fixture output did not arrive");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_for_both_streams_to_overflow(session: &ActiveNativePgliteProcessSession) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let both_overflowed = {
+                let output = session
+                    .custody
+                    .as_ref()
+                    .expect("active custody")
+                    .driver
+                    .as_ref()
+                    .expect("active driver")
+                    .output
+                    .lock()
+                    .unwrap_or_else(|fault| fault.into_inner());
+                output
+                    .stdout
+                    .as_ref()
+                    .is_some_and(NativeCapturedOutput::exceeded_limit)
+                    && output
+                        .stderr
+                        .as_ref()
+                        .is_some_and(NativeCapturedOutput::exceeded_limit)
+            };
+            if both_overflowed {
+                return;
+            }
+            assert!(Instant::now() < deadline, "fixture output did not overflow");
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1678,6 +1753,78 @@ mod tests {
     }
 
     #[test]
+    fn unbounded_output_is_drained_but_bounded_and_cannot_mint_retirement() {
+        let session = NativeSessionOwner
+            .spawn(fixture(
+                "head -c 131072 /dev/zero; head -c 98304 /dev/zero >&2; sleep 30",
+                |_| {},
+            ))
+            .expect("unbounded-output fixture session");
+        let pid = child_pid(&session);
+        wait_for_both_streams_to_overflow(&session);
+
+        let NativeSessionDisposition::Indeterminate(indeterminate) =
+            session.retire_once(Duration::from_secs(2))
+        else {
+            panic!("truncated output minted retirement");
+        };
+        assert!(matches!(
+            indeterminate.typed_fault,
+            NativeIndeterminateFault::DriverTerminal(NativeDriverFault::OutputLimitExceeded {
+                stdout_truncated_bytes: _,
+                stderr_truncated_bytes: _,
+                limit: MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM,
+            })
+        ));
+        let containment =
+            supervisor().take_settlement(indeterminate.quarantine, Duration::from_secs(2));
+        let stdout = containment.driver.output.stdout.expect("stdout capture");
+        let stderr = containment.driver.output.stderr.expect("stderr capture");
+        assert_eq!(stdout.bytes.len(), MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM);
+        assert_eq!(stderr.bytes.len(), MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM);
+        assert!(stdout.truncated_bytes > 0);
+        assert!(stderr.truncated_bytes > 0);
+        let Err(NativeDriverFault::OutputLimitExceeded {
+            stdout_truncated_bytes,
+            stderr_truncated_bytes,
+            limit,
+        }) = containment.driver.terminal
+        else {
+            panic!("supervisor lost typed output-limit settlement");
+        };
+        assert_eq!(stdout_truncated_bytes, stdout.truncated_bytes);
+        assert_eq!(stderr_truncated_bytes, stderr.truncated_bytes);
+        assert_eq!(limit, MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM);
+        wait_until_absent(pid);
+    }
+
+    #[test]
+    fn both_stream_capture_algebras_record_exact_truncation() {
+        let mut output = NativeSessionOutput::for_streams(true, true);
+        let stdout_bytes = vec![b'o'; MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM + 7];
+        let stderr_bytes = vec![b'e'; MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM + 11];
+        output
+            .stdout
+            .as_mut()
+            .expect("stdout capture")
+            .capture(&stdout_bytes);
+        output
+            .stderr
+            .as_mut()
+            .expect("stderr capture")
+            .capture(&stderr_bytes);
+
+        let stdout = output.stdout.expect("stdout result");
+        let stderr = output.stderr.expect("stderr result");
+        assert_eq!(stdout.bytes.len(), MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM);
+        assert_eq!(stderr.bytes.len(), MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM);
+        assert_eq!(stdout.truncated_bytes, 7);
+        assert_eq!(stderr.truncated_bytes, 11);
+        assert!(stdout.bytes.iter().all(|byte| *byte == b'o'));
+        assert!(stderr.bytes.iter().all(|byte| *byte == b'e'));
+    }
+
+    #[test]
     fn active_session_and_receipt_are_affine() {
         fn consume(_session: ActiveNativePgliteProcessSession) {}
         let _one_shot: fn(ActiveNativePgliteProcessSession) = consume;
@@ -1689,5 +1836,7 @@ mod tests {
         let source = include_str!("native_session.rs");
         assert!(!source.contains(concat!(".", "wait", "()")));
         assert!(!source.contains(concat!("read_to_", "end")));
+        assert!(!source.contains(concat!("captured.bytes.", "extend_from_slice")));
+        assert!(source.contains("MAX_CAPTURED_OUTPUT_BYTES_PER_STREAM"));
     }
 }
