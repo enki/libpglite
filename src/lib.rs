@@ -9,6 +9,9 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
+#[allow(dead_code)] // First owner checkpoint; the typed ABI v3 consumer follows.
+mod native_session;
+
 #[cfg(feature = "dynamic-loading")]
 pub mod dynamic;
 #[cfg(feature = "client-tokio-postgres")]
