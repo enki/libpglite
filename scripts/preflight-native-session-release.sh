@@ -11,13 +11,14 @@ usage: scripts/preflight-native-session-release.sh <version>
 Verifies the admitted durable-session source boundary:
 
   - all retained script regressions and workspace tests
-  - process-session containment and bounded output custody
+  - frozen external generation-authority prose and canonical ABI-v3 header
+  - retained process-session and bounded-output regressions
   - deletion of the former dynamic shared-library product/resolver
   - the single packaged ABI-v3 symbol inventory
   - Cargo source-package verification
 
-Native worker linking and symbol verification remain unadmitted until the
-ABI-v3 signatures and worker transport contract are frozen.
+Broker, supervisor, worker, shared-library linking, and release admission
+remain unimplemented; this preflight does not claim those runtime products.
 USAGE
 }
 
@@ -96,9 +97,11 @@ if [[ ! -f "$package" ]]; then
   echo "verified Cargo package was not produced: $package" >&2
   exit 1
 fi
-if ! tar -tf "$package" | grep -Fx "libpglite-${crate_version}/abi/plugin-v3.symbols" >/dev/null; then
-  echo "verified Cargo package omits abi/plugin-v3.symbols" >&2
-  exit 1
-fi
+for abi_file in abi/plugin-v3.symbols abi/libpglite-plugin-v3.h; do
+  if ! tar -tf "$package" | grep -Fx "libpglite-${crate_version}/${abi_file}" >/dev/null; then
+    echo "verified Cargo package omits ${abi_file}" >&2
+    exit 1
+  fi
+done
 
 echo "==> preflight ${release_version}: complete"
