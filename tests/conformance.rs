@@ -1,8 +1,5 @@
 use libpglite::PgliteConfig;
-use libpglite::plugin_abi::{
-    LIBPGLITE_PLUGIN_ABI_VERSION, LIBPGLITE_PLUGIN_STATUS_ERROR, LIBPGLITE_PLUGIN_STATUS_OK,
-    LibpglitePluginBuffer, LibpglitePluginStatus,
-};
+use libpglite::plugin_abi::{LIBPGLITE_PLUGIN_ABI_V3_SYMBOLS, LIBPGLITE_PLUGIN_ABI_VERSION};
 
 #[test]
 fn config_defaults_match_postgres_convention() {
@@ -30,21 +27,13 @@ fn config_rejects_empty_authority_fields() {
 }
 
 #[test]
-fn plugin_abi_status_layout_is_stable() {
-    assert_eq!(LIBPGLITE_PLUGIN_ABI_VERSION, 2);
-    assert_eq!(LIBPGLITE_PLUGIN_STATUS_OK, 0);
-    assert_eq!(LIBPGLITE_PLUGIN_STATUS_ERROR, 1);
-    assert_eq!(
-        std::mem::align_of::<LibpglitePluginStatus>(),
-        std::mem::align_of::<usize>()
-    );
-    assert!(
-        std::mem::size_of::<LibpglitePluginStatus>()
-            >= std::mem::size_of::<u32>() + std::mem::size_of::<LibpglitePluginBuffer>()
-    );
-
-    let ok = LibpglitePluginStatus::ok(LibpglitePluginBuffer::empty());
-    assert_eq!(ok.code, LIBPGLITE_PLUGIN_STATUS_OK);
-    assert!(ok.payload.data.is_null());
-    assert_eq!(ok.payload.len, 0);
+fn plugin_abi_v3_inventory_has_only_consuming_session_operations() {
+    assert_eq!(LIBPGLITE_PLUGIN_ABI_VERSION, 3);
+    let symbols: Vec<_> = LIBPGLITE_PLUGIN_ABI_V3_SYMBOLS.lines().collect();
+    assert_eq!(symbols.len(), 6);
+    assert!(symbols.iter().all(|symbol| !symbol.contains("buffer")
+        && !symbol.contains("status")
+        && !symbol.contains("destroy")
+        && !symbol.contains("shutdown")
+        && !symbol.contains("output")));
 }

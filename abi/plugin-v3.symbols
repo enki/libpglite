@@ -1,0 +1,6 @@
+libpglite_plugin_abi_version
+libpglite_plugin_session_start
+libpglite_plugin_session_execute
+libpglite_plugin_session_retire
+libpglite_plugin_session_cancel
+libpglite_plugin_session_disposition_release

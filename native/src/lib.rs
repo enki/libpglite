@@ -1,13 +1,9 @@
 //! Native PGlite adapter for the stable `libpglite` facade.
 //!
-//! This crate is intentionally internal. Product hosts should load it through
-//! the dynamic plugin instead of statically linking it.
+//! This crate is intentionally internal. The supervised native worker owns this
+//! engine; product hosts cannot construct or link it as session authority.
 
-#[cfg(not(feature = "internal-adapter"))]
-compile_error!(
-    "`libpglite-native` is an internal implementation crate. Build the dynamic \
-     plugin instead of statically linking this crate into a downstream host."
-);
+#![allow(dead_code)]
 
 #[cfg(libpglite_native_link_pglite)]
 use std::ffi::CString;
@@ -32,9 +28,7 @@ use std::sync::OnceLock;
 #[cfg(libpglite_native_link_pglite)]
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use libpglite::{
-    PgliteBackendOutputLedger, PgliteConfig, PgliteError, PgliteResult, PgliteRuntime,
-};
+use libpglite::{PgliteBackendOutputLedger, PgliteConfig, PgliteError, PgliteResult};
 #[cfg(libpglite_native_link_pglite)]
 use libpglite::{PgliteBackendOutputRecord, PgliteBackendOutputStream};
 
@@ -98,7 +92,7 @@ mod ffi {
 }
 
 #[derive(Debug)]
-pub struct NativePgliteRuntime {
+struct NativeWorkerEngine {
     #[cfg(libpglite_native_link_pglite)]
     config: PgliteConfig,
     #[cfg(libpglite_native_link_pglite)]
@@ -147,8 +141,8 @@ static ACTIVE_TRANSPORT: AtomicPtr<NativeTransport> = AtomicPtr::new(ptr::null_m
 #[cfg(libpglite_native_link_pglite)]
 static NATIVE_STDIO_CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-impl PgliteRuntime for NativePgliteRuntime {
-    fn open(config: PgliteConfig) -> PgliteResult<Self> {
+impl NativeWorkerEngine {
+    fn start(config: PgliteConfig) -> PgliteResult<Self> {
         config.validate()?;
         #[cfg(libpglite_native_link_pglite)]
         {
@@ -204,14 +198,14 @@ impl PgliteRuntime for NativePgliteRuntime {
         }
     }
 
-    fn exec_protocol_raw(&mut self, message: &[u8]) -> PgliteResult<Vec<u8>> {
+    fn execute_protocol(&mut self, message: &[u8]) -> PgliteResult<Vec<u8>> {
         #[cfg(libpglite_native_link_pglite)]
         if !matches!(self.lifecycle, NativeRuntimeLifecycle::Active(_)) {
-            return Err(PgliteError::RuntimeShutdown);
+            return Err(PgliteError::SessionInactive);
         }
         #[cfg(not(libpglite_native_link_pglite))]
         if self.shutdown {
-            return Err(PgliteError::RuntimeShutdown);
+            return Err(PgliteError::SessionInactive);
         }
         #[cfg(libpglite_native_link_pglite)]
         {
@@ -278,34 +272,24 @@ impl PgliteRuntime for NativePgliteRuntime {
         }
     }
 
-    fn shutdown(&mut self) -> PgliteResult<()> {
+    fn retire_session(mut self) -> PgliteResult<PgliteBackendOutputLedger> {
         #[cfg(libpglite_native_link_pglite)]
         {
-            self.retire()
+            self.retire()?;
+            Ok(std::mem::take(&mut self.backend_output))
         }
         #[cfg(not(libpglite_native_link_pglite))]
         {
             if self.shutdown {
-                return Ok(());
+                return Err(PgliteError::SessionInactive);
             }
             self.shutdown = true;
-            Ok(())
-        }
-    }
-
-    fn take_backend_output(&mut self) -> PgliteBackendOutputLedger {
-        #[cfg(libpglite_native_link_pglite)]
-        {
-            return std::mem::take(&mut self.backend_output);
-        }
-        #[cfg(not(libpglite_native_link_pglite))]
-        {
-            PgliteBackendOutputLedger::empty()
+            Ok(PgliteBackendOutputLedger::empty())
         }
     }
 }
 
-impl Drop for NativePgliteRuntime {
+impl Drop for NativeWorkerEngine {
     fn drop(&mut self) {
         #[cfg(libpglite_native_link_pglite)]
         {
@@ -316,7 +300,7 @@ impl Drop for NativePgliteRuntime {
     }
 }
 
-impl NativePgliteRuntime {
+impl NativeWorkerEngine {
     #[cfg(libpglite_native_link_pglite)]
     fn retire(&mut self) -> PgliteResult<()> {
         let lifecycle =
@@ -328,7 +312,7 @@ impl NativePgliteRuntime {
                 return Ok(());
             }
             NativeRuntimeLifecycle::Starting | NativeRuntimeLifecycle::Indeterminate => {
-                return Err(PgliteError::RuntimeShutdown);
+                return Err(PgliteError::SessionInactive);
             }
         };
 
@@ -338,7 +322,9 @@ impl NativePgliteRuntime {
                 return self.finish_retirement_fault(NativeRetirementFault::Retaining {
                     permit,
                     cause: NativeRetainingCause::StdioCaptureGuardPoisoned,
-                    source: PgliteError::shutdown("native backend stdio capture guard is poisoned"),
+                    source: PgliteError::retirement(
+                        "native backend stdio capture guard is poisoned",
+                    ),
                 });
             }
         };
@@ -818,7 +804,7 @@ impl<'owner> NativeActivePermit<'owner> {
                 self.armed = false;
                 Err(NativeRetirementFault::Indeterminate {
                     cause: indeterminate.cause,
-                    source: PgliteError::shutdown(format!(
+                    source: PgliteError::retirement(format!(
                         "native PGlite lifecycle became indeterminate during {:?}: {:?}",
                         indeterminate.phase, indeterminate.cause
                     )),
@@ -859,7 +845,7 @@ impl<'owner> NativeRetirementGuard<'owner> {
                 self.armed = false;
                 Err(NativeRetirementFault::Indeterminate {
                     cause: indeterminate.cause,
-                    source: PgliteError::shutdown(format!(
+                    source: PgliteError::retirement(format!(
                         "native PGlite retirement commit became indeterminate during {:?}: {:?}",
                         indeterminate.phase, indeterminate.cause
                     )),
@@ -1305,7 +1291,7 @@ fn remove_current_single_user_postmaster_pid(data_dir: &std::path::Path) -> Pgli
     };
     if pid != std::process::id() as i32 {
         if native_process_is_alive(pid) {
-            return Err(PgliteError::shutdown(format!(
+            return Err(PgliteError::retirement(format!(
                 "native PGlite data directory {} is locked by active single-user process {pid}",
                 data_dir.display()
             )));
@@ -1556,7 +1542,7 @@ mod tests {
         let fault = NativeRetirementFault::Retaining {
             permit,
             cause: NativeRetainingCause::StdioCaptureSetupFailed,
-            source: PgliteError::shutdown("fixture capture setup fault"),
+            source: PgliteError::retirement("fixture capture setup fault"),
         };
         match fault {
             NativeRetirementFault::Retaining {

@@ -234,14 +234,10 @@ fi
 
 validate_plugin_exports() {
   local binary="$1"
-  local required=(
-    libpglite_plugin_abi_version
-    libpglite_plugin_buffer_free
-    libpglite_plugin_runtime_create
-    libpglite_plugin_runtime_destroy
-    libpglite_plugin_runtime_exec_protocol_raw
-    libpglite_plugin_runtime_shutdown
-  )
+  local required=()
+  while IFS= read -r symbol; do
+    required+=("$symbol")
+  done <"$repo_root/abi/plugin-v3.symbols"
 
   local symbols
   symbols="$(defined_symbols "$binary" | sort -u)"
@@ -259,21 +255,12 @@ validate_plugin_exports() {
     local unexpected=0
     while read -r symbol; do
       [[ -z "$symbol" ]] && continue
-      case "$symbol" in
-        libpglite_plugin_abi_version|\
-        libpglite_plugin_buffer_free|\
-        libpglite_plugin_runtime_create|\
-        libpglite_plugin_runtime_destroy|\
-        libpglite_plugin_runtime_exec_protocol_raw|\
-        libpglite_plugin_runtime_shutdown)
-          ;;
-        *)
+      if ! grep -Fx "$symbol" "$repo_root/abi/plugin-v3.symbols" >/dev/null; then
           if ! grep -Fx "$symbol" "$allowed_backend_exports" >/dev/null; then
             echo "Linux native plugin exports symbol outside the host ABI and generated backend export set: $symbol" >&2
             unexpected=1
           fi
-          ;;
-      esac
+      fi
     done <<<"$symbols"
     rm -f "$allowed_backend_exports"
 

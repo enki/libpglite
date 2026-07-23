@@ -13,14 +13,11 @@ import sys
 import tempfile
 
 
-ABI_SYMBOLS = {
-    "libpglite_plugin_abi_version",
-    "libpglite_plugin_buffer_free",
-    "libpglite_plugin_runtime_create",
-    "libpglite_plugin_runtime_destroy",
-    "libpglite_plugin_runtime_exec_protocol_raw",
-    "libpglite_plugin_runtime_shutdown",
-}
+ABI_SYMBOLS = set(
+    (pathlib.Path(__file__).resolve().parents[1] / "abi" / "plugin-v3.symbols")
+    .read_text(encoding="utf-8")
+    .splitlines()
+)
 RAW_PROTOCOL_CASES = {
     "startup",
     "simple-query",

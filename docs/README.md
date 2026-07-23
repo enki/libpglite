@@ -63,15 +63,9 @@ What is now closed:
 - ADR-0004 has also moved to `docs/done/` after a production-mode macOS package
   command wrote a `runtime-ready` archive and the generated archive passed
   strict package doctor/self-test.
-- ADR-0014 has moved to `docs/done/` after the ABI-2 dynamic plugin exposed a
-  backend-output drain, focused native tests proved startup/shutdown output
-  drains through the ledger, and native preflight rebuilt and packaged the
-  plugin.
-- ADR-0015 has moved to `docs/done/` after the retained `tokio-postgres` session
-  began carrying an affine backend-output drain through `connect(...)`,
-  `connect_with_driver(...)`, and `PgliteTokioPostgresSession::into_parts(...)`.
-  Downstream projection into provider/test diagnostics is explicitly product
-  host scope rather than unfinished libpglite substrate.
+- ADR-0014 and ADR-0015 remain historical closing records for the deleted ABI v2
+  runtime. The durable-session contract supersedes their detachable output and
+  caller-owned driver surfaces.
 - ADR-0016 has moved to `docs/done/` after the package doctor self-test proved a
   symlinked product host resolves its bundled plugin and Postgres prefix beside
   the canonical real executable, while release tests cover Cargo `deps` parent
@@ -80,10 +74,8 @@ What is now closed:
   became a required packaged conformance result, package doctor validates it,
   and the extracted-package self-test proved native startup ignores a live
   inherited stdin pipe.
-- ADR-0018 has moved to `docs/done/` after the package doctor self-test proved
-  `DynamicPgliteRuntime::open(...)` works from current-executable bundled
-  resolution with plugin/cache/test override environment removed, and release
-  tests proved product diagnostics do not point hosts at an ambient cache.
+- ADR-0018 remains the historical bundled-plugin record. ABI v3 no longer admits
+  its host-side dynamic-runtime construction surface.
 - `scripts/preflight-linux-smolvm.sh 0.1.0` passed again on 2026-05-21 after
   the final package doctor self-test was extended to run the high-level
   `tokio-postgres` client from the extracted package.

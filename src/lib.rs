@@ -9,61 +9,21 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
-#[allow(dead_code)] // First owner checkpoint; the typed ABI v3 consumer follows.
+#[allow(dead_code)]
 mod native_session;
 
-#[cfg(feature = "dynamic-loading")]
-pub mod dynamic;
-#[cfg(feature = "client-tokio-postgres")]
-pub mod postgres_client;
 pub mod release;
 
 pub type PgliteResult<T> = Result<T, PgliteError>;
 
 pub mod plugin_abi {
-    pub const LIBPGLITE_PLUGIN_ABI_VERSION: u32 = 2;
+    /// The hard-cut durable-session ABI. Version 2 is never admitted.
+    pub const LIBPGLITE_PLUGIN_ABI_VERSION: u32 = 3;
 
-    pub const LIBPGLITE_PLUGIN_STATUS_OK: u32 = 0;
-    pub const LIBPGLITE_PLUGIN_STATUS_ERROR: u32 = 1;
-
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy)]
-    pub struct LibpglitePluginBuffer {
-        pub data: *mut u8,
-        pub len: usize,
-    }
-
-    impl LibpglitePluginBuffer {
-        pub const fn empty() -> Self {
-            Self {
-                data: std::ptr::null_mut(),
-                len: 0,
-            }
-        }
-    }
-
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy)]
-    pub struct LibpglitePluginStatus {
-        pub code: u32,
-        pub payload: LibpglitePluginBuffer,
-    }
-
-    impl LibpglitePluginStatus {
-        pub const fn ok(payload: LibpglitePluginBuffer) -> Self {
-            Self {
-                code: LIBPGLITE_PLUGIN_STATUS_OK,
-                payload,
-            }
-        }
-
-        pub const fn error(payload: LibpglitePluginBuffer) -> Self {
-            Self {
-                code: LIBPGLITE_PLUGIN_STATUS_ERROR,
-                payload,
-            }
-        }
-    }
+    /// One contract-owned inventory. It contains only opaque, consuming
+    /// session operations; raw buffer/status and blind lifecycle symbols are
+    /// intentionally absent.
+    pub const LIBPGLITE_PLUGIN_ABI_V3_SYMBOLS: &str = include_str!("../abi/plugin-v3.symbols");
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,20 +140,6 @@ impl PgliteConfig {
     }
 }
 
-pub trait PgliteRuntime {
-    fn open(config: PgliteConfig) -> PgliteResult<Self>
-    where
-        Self: Sized;
-
-    fn exec_protocol_raw(&mut self, message: &[u8]) -> PgliteResult<Vec<u8>>;
-
-    fn shutdown(&mut self) -> PgliteResult<()>;
-
-    fn take_backend_output(&mut self) -> PgliteBackendOutputLedger {
-        PgliteBackendOutputLedger::empty()
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PgliteError {
     #[error("PGlite configuration error: {message}")]
@@ -202,10 +148,10 @@ pub enum PgliteError {
     Initialize { message: String },
     #[error("PGlite protocol execution failed: {message}")]
     Protocol { message: String },
-    #[error("PGlite shutdown failed: {message}")]
-    Shutdown { message: String },
-    #[error("PGlite runtime is already shut down")]
-    RuntimeShutdown,
+    #[error("PGlite retirement failed: {message}")]
+    Retirement { message: String },
+    #[error("PGlite session is not active")]
+    SessionInactive,
 }
 
 impl PgliteError {
@@ -227,8 +173,8 @@ impl PgliteError {
         }
     }
 
-    pub fn shutdown(message: impl Into<String>) -> Self {
-        Self::Shutdown {
+    pub fn retirement(message: impl Into<String>) -> Self {
+        Self::Retirement {
             message: message.into(),
         }
     }
