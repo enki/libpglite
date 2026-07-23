@@ -81,13 +81,6 @@ impl NativeSessionOwner {
             custody: Some(guard.release()),
         })
     }
-
-    /// Production recovery operation for custody retained when a supervisor
-    /// thread could not be created. The same quarantined work is resubmitted;
-    /// it is never reconstructed from a pid or output parts.
-    fn retry_quarantined(&self) {
-        supervisor().retry_pending();
-    }
 }
 
 #[derive(Debug)]
@@ -700,25 +693,36 @@ fn finish_after_destructive_signal(
     let custody = guard.custody_mut();
     if custody.termination_signal.map(|signal| signal.signal) == Some(libc::SIGTERM) {
         let grace = deadline.child_deadline(Duration::from_millis(50));
-        match reap_child_until(custody, grace) {
-            Ok(exit) => custody.reaped_exit = Some(exit),
-            Err(NativeReapFault::Deadline) => {
-                match signal_process_group(&custody.process_group, libc::SIGKILL) {
-                    Ok(signal) => custody.termination_signal = Some(signal),
-                    Err(fault) => {
-                        return NativeSessionDisposition::Indeterminate(guard.quarantine(
-                            NativeIndeterminateFault::ProcessCleanup(
-                                NativeCleanupFault::ProcessGroupSignal(fault),
-                            ),
-                        ));
-                    }
+        match wait_for_process_group_absence(custody, grace) {
+            Ok(true) => {}
+            Ok(false) => match signal_process_group(&custody.process_group, libc::SIGKILL) {
+                Ok(signal) => custody.termination_signal = Some(signal),
+                Err(fault) => {
+                    return NativeSessionDisposition::Indeterminate(guard.quarantine(
+                        NativeIndeterminateFault::ProcessCleanup(
+                            NativeCleanupFault::ProcessGroupSignal(fault),
+                        ),
+                    ));
                 }
-            }
+            },
             Err(fault) => {
-                return NativeSessionDisposition::Indeterminate(guard.quarantine(
-                    NativeIndeterminateFault::ProcessCleanup(NativeCleanupFault::Reap(fault)),
-                ));
+                return NativeSessionDisposition::Indeterminate(
+                    guard.quarantine(NativeIndeterminateFault::ProcessCleanup(fault)),
+                );
             }
+        }
+    }
+    match wait_for_process_group_absence(custody, deadline.expires_at) {
+        Ok(true) => {}
+        Ok(false) => {
+            return NativeSessionDisposition::Indeterminate(
+                guard.quarantine(NativeIndeterminateFault::DeadlineAfterTerminationSignal),
+            );
+        }
+        Err(fault) => {
+            return NativeSessionDisposition::Indeterminate(
+                guard.quarantine(NativeIndeterminateFault::ProcessCleanup(fault)),
+            );
         }
     }
     if custody.reaped_exit.is_none() {
@@ -865,6 +869,40 @@ fn reap_child_until(
             Err(source) if source.kind() == io::ErrorKind::Interrupted => {}
             Err(source) => return Err(NativeReapFault::Os(source)),
         }
+    }
+}
+
+/// Waits for the dedicated process group to have no live member while also
+/// reaping the exact leader whenever it exits. Leader reap is deliberately not
+/// treated as group absence: an inherited descendant may outlive it.
+fn wait_for_process_group_absence(
+    custody: &mut NativeProcessCustody,
+    deadline: Instant,
+) -> Result<bool, NativeCleanupFault> {
+    loop {
+        if custody.reaped_exit.is_none() {
+            if custody.control.injected_reap_failures > 0 {
+                custody.control.injected_reap_failures -= 1;
+                return Err(NativeCleanupFault::Reap(NativeReapFault::Injected));
+            }
+            match custody.child.try_wait() {
+                Ok(Some(exit)) => custody.reaped_exit = Some(exit),
+                Ok(None) => {}
+                Err(source) if source.kind() == io::ErrorKind::Interrupted => {}
+                Err(source) => {
+                    return Err(NativeCleanupFault::Reap(NativeReapFault::Os(source)));
+                }
+            }
+        }
+        match signal_process_group(&custody.process_group, 0) {
+            Ok(evidence) if evidence.already_absent => return Ok(true),
+            Ok(_) => {}
+            Err(fault) => return Err(NativeCleanupFault::ProcessGroupSignal(fault)),
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1054,7 +1092,6 @@ fn drain_available(
 struct NativeSessionSupervisor {
     next_generation: AtomicU64,
     next_ticket: AtomicU64,
-    pending: Mutex<Vec<SupervisorWork>>,
     settlements: Mutex<HashMap<u64, NativeChildContainment>>,
 }
 
@@ -1069,7 +1106,6 @@ impl NativeSessionSupervisor {
         Self {
             next_generation: AtomicU64::new(1),
             next_ticket: AtomicU64::new(1),
-            pending: Mutex::new(Vec::new()),
             settlements: Mutex::new(HashMap::new()),
         }
     }
@@ -1089,49 +1125,33 @@ impl NativeSessionSupervisor {
     }
 
     fn launch(&'static self, mut work: SupervisorWork) {
-        if work.custody.control.supervisor_spawn_failures > 0 {
-            work.custody.control.supervisor_spawn_failures -= 1;
-            self.pending
-                .lock()
-                .unwrap_or_else(|fault| fault.into_inner())
-                .push(work);
-            return;
-        }
-        let work_cell = Arc::new(Mutex::new(Some(work)));
-        let thread_work = Arc::clone(&work_cell);
-        let spawn = thread::Builder::new()
-            .name("libpglite-native-supervisor".to_owned())
-            .spawn(move || {
-                let work = thread_work
-                    .lock()
-                    .unwrap_or_else(|fault| fault.into_inner())
-                    .take()
-                    .expect("supervisor receives custody once");
-                supervisor().settle(work);
-            });
-        if spawn.is_err() {
-            let work = work_cell
+        loop {
+            if work.custody.control.supervisor_spawn_failures > 0 {
+                work.custody.control.supervisor_spawn_failures -= 1;
+                thread::sleep(DRIVER_POLL);
+                continue;
+            }
+            let work_cell = Arc::new(Mutex::new(Some(work)));
+            let thread_work = Arc::clone(&work_cell);
+            let spawn = thread::Builder::new()
+                .name("libpglite-native-supervisor".to_owned())
+                .spawn(move || {
+                    let work = thread_work
+                        .lock()
+                        .unwrap_or_else(|fault| fault.into_inner())
+                        .take()
+                        .expect("supervisor receives custody once");
+                    supervisor().settle(work);
+                });
+            if spawn.is_ok() {
+                return;
+            }
+            work = work_cell
                 .lock()
                 .unwrap_or_else(|fault| fault.into_inner())
                 .take()
                 .expect("failed supervisor spawn retains custody");
-            self.pending
-                .lock()
-                .unwrap_or_else(|fault| fault.into_inner())
-                .push(work);
-        }
-    }
-
-    fn retry_pending(&'static self) {
-        let pending = {
-            let mut pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(|fault| fault.into_inner());
-            std::mem::take(&mut *pending)
-        };
-        for work in pending {
-            self.launch(work);
+            thread::sleep(DRIVER_POLL);
         }
     }
 
@@ -1222,12 +1242,18 @@ fn force_cleanup_attempt(
     {
         return Err(Box::new(custody));
     }
+    // Group cleanup is independent of leader state. A reaped leader can leave
+    // TERM-resistant descendants in its dedicated group.
+    let group_kill = match signal_process_group(&custody.process_group, libc::SIGKILL) {
+        Ok(evidence) => evidence,
+        Err(_) => return Err(Box::new(custody)),
+    };
+    custody.termination_signal = Some(group_kill);
+    match wait_for_process_group_absence(&mut custody, deadline) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return Err(Box::new(custody)),
+    }
     if custody.reaped_exit.is_none() {
-        let group_kill = match signal_process_group(&custody.process_group, libc::SIGKILL) {
-            Ok(evidence) => evidence,
-            Err(_) => return Err(Box::new(custody)),
-        };
-        custody.termination_signal = Some(group_kill);
         match reap_child_until(&mut custody, deadline) {
             Ok(exit) => custody.reaped_exit = Some(exit),
             Err(_) => return Err(Box::new(custody)),
@@ -1544,9 +1570,8 @@ mod tests {
     }
 
     #[test]
-    fn drop_reaper_spawn_failure_retains_then_retries_same_custody() {
-        let owner = NativeSessionOwner;
-        let session = owner
+    fn drop_reaper_spawn_failure_automatically_retries_same_custody() {
+        let session = NativeSessionOwner
             .spawn(fixture("printf drop; sleep 30", |control| {
                 control.supervisor_spawn_failures = 1;
             }))
@@ -1555,11 +1580,6 @@ mod tests {
         let pid = child_pid(&session);
         wait_for_stdout(&session, b"drop");
         drop(session);
-        assert!(
-            process_exists(pid),
-            "failed spawn must not synchronously discard custody"
-        );
-        owner.retry_quarantined();
         let containment =
             supervisor().take_generation_settlement(generation, Duration::from_secs(2));
         assert_eq!(containment.child_pid, pid);
@@ -1616,6 +1636,44 @@ mod tests {
             panic!("group retirement did not settle");
         };
         wait_until_absent(child);
+        wait_until_absent(descendant);
+    }
+
+    #[test]
+    fn retirement_kills_term_resistant_descendant_after_leader_reap() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let descendant_file = directory.path().join("term-resistant-descendant.pid");
+        let script = concat!(
+            "sh -c '",
+            "trap \"\" TERM; ",
+            "echo $$ > \"$LIBPGLITE_DESCENDANT_PID_FILE\"; ",
+            "while :; do sleep 1; done",
+            "' & wait",
+        );
+        let mut fixture_command = command(script);
+        fixture_command.env("LIBPGLITE_DESCENDANT_PID_FILE", &descendant_file);
+        let session = NativeSessionOwner
+            .spawn(WorkerLaunch::Fixture {
+                command: Box::new(fixture_command),
+                control: LaunchControl::production(),
+            })
+            .expect("hostile descendant fixture session");
+        let leader = child_pid(&session);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !descendant_file.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let descendant: u32 = fs::read_to_string(&descendant_file)
+            .expect("term-resistant descendant pid")
+            .trim()
+            .parse()
+            .expect("numeric descendant pid");
+
+        let NativeSessionDisposition::Retired(_) = session.retire_once(Duration::from_secs(3))
+        else {
+            panic!("TERM-resistant descendant prevented exact retirement");
+        };
+        wait_until_absent(leader);
         wait_until_absent(descendant);
     }
 

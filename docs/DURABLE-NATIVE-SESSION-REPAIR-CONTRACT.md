@@ -118,3 +118,54 @@ output-drain symbol family are deleted rather than retained behind errors or
 aliases. Future Wasm compatibility means only that a future isolated worker may
 implement this same private algebra after providing its own hostile evidence;
 this repair adds no Wasm code or backend-selection surface.
+
+## Correction Delta Contract
+
+- Bucket: `POSITIVE`, complete native process-group containment and production
+  worker/ABI-v3 admission.
+- First source edit: make process-group absence, independently of leader reap,
+  a required fact before `NativeRetiredSession` or
+  `NativeChildContainment` can be constructed.
+- Owner boundary: `NativeSessionOwner`, `NativeSessionSupervisor`, and the
+  owned `libpglite-native-worker` executable remain the sole lifecycle SCC.
+- Selected input: the exact `NativeProcessCustody`, including its child handle,
+  dedicated process-group identity, output driver, pipes, and retry control.
+- Output product/state: `Retired` only after leader reap plus process-group
+  absence plus driver/channel/EOF proof; otherwise exact custody remains with
+  `Indeterminate` supervision and automatic retry.
+- Final observation owner: the supervisor containment record or consuming
+  ABI-v3 disposition; neither exposes a pid, group, driver, output part, or
+  reconstructible lifecycle selector.
+- One-shot proof: group probing and escalation mutate only the same custody;
+  no handle, disposition, or retry input is cloned or reconstructed.
+- Existing typed fault: group-probe and deadline failures settle through the
+  existing process-cleanup/indeterminate fault families.
+- Forbidden old shape removed: leader-reap-as-group-proof, manual-only pending
+  retry, nonexistent plugin package/features/scripts in release preflight,
+  unbounded backend capture reads, and an inventory without packaged ABI data.
+- First stale caller: release preflight's deleted dynamic-plugin build and test
+  commands.
+- Tripwire terms: `dynamic-loading`, `client-tokio-postgres`,
+  `libpglite-plugin-native`, `test-plugin-build-rs.py`, bare `read_to_end`, and
+  package archives missing `abi/plugin-v3.symbols`.
+
+NO-EDIT:
+- Target: frozen ABI-v3 lifecycle algebra + concrete C ABI signatures -> six
+  production worker exports.
+- Attempted/rejected first source edit: add guessed pointer/status/envelope
+  signatures for `libpglite_plugin_abi_version`,
+  `libpglite_plugin_session_start`, `libpglite_plugin_session_execute`,
+  `libpglite_plugin_session_retire`, `libpglite_plugin_session_cancel`, and
+  `libpglite_plugin_session_disposition_release` in `native/src/lib.rs`.
+- Required first source edit: add the independently frozen ABI-v3 signature,
+  typed envelope, allocation-custody, and worker-transport contract to the ABI
+  owner document, then implement those exact definitions at the worker owner.
+- Resolver row, if Required first source edit is not same-row: ABI-v3
+  arbitration owned by the coordinating parent.
+- Blocking symbol/fact: `abi/plugin-v3.symbols` names exports but defines no
+  parameter types, return types, opaque-handle transitions, envelope layout,
+  or protocol transport.
+- Why alternate actions are RAW, cyclic, or do not produce B: inventing a
+  pointer/buffer/status signature would recreate the forbidden raw ABI;
+  exporting no-op symbols or a global singleton would not produce the frozen
+  affine session transition.

@@ -40,6 +40,8 @@ const PGLITE_EXIT_ALIVE: i32 = 99;
 const POSTGRES_MAIN_LONGJMP: i32 = 100;
 #[cfg(any(test, libpglite_native_link_pglite))]
 const POSTMASTER_PID_FILE: &str = "postmaster.pid";
+#[cfg(libpglite_native_link_pglite)]
+const MAX_CAPTURED_BACKEND_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(libpglite_native_link_pglite)]
 mod ffi {
@@ -1144,12 +1146,25 @@ impl CapturedFd {
             ))
         })?;
         let mut bytes = Vec::new();
-        self.file.read_to_end(&mut bytes).map_err(|error| {
-            PgliteError::initialize(format!(
-                "native backend stdio capture failed to read {} output: {error}",
-                self.label
-            ))
-        })?;
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let length = self.file.read(&mut buffer).map_err(|error| {
+                PgliteError::initialize(format!(
+                    "native backend stdio capture failed to read {} output: {error}",
+                    self.label
+                ))
+            })?;
+            if length == 0 {
+                break;
+            }
+            if bytes.len().saturating_add(length) > MAX_CAPTURED_BACKEND_OUTPUT_BYTES {
+                return Err(PgliteError::initialize(format!(
+                    "native backend {} output exceeded the {} byte custody limit",
+                    self.label, MAX_CAPTURED_BACKEND_OUTPUT_BYTES
+                )));
+            }
+            bytes.extend_from_slice(&buffer[..length]);
+        }
         if bytes.is_empty() {
             Ok(None)
         } else {
@@ -1706,5 +1721,12 @@ mod tests {
 
             assert_eq!(lock, Some(PostmasterPidLock::Postmaster));
         });
+    }
+
+    #[test]
+    fn backend_capture_read_is_explicitly_bounded() {
+        let source = include_str!("lib.rs");
+        assert!(!source.contains(concat!("read_to_", "end")));
+        assert!(source.contains("MAX_CAPTURED_BACKEND_OUTPUT_BYTES"));
     }
 }

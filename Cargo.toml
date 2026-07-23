@@ -10,6 +10,7 @@ readme = "README.md"
 keywords = ["postgres", "pglite", "embedding", "ffi", "plugin"]
 categories = ["api-bindings", "database"]
 include = [
+    "/abi/**",
     "/Cargo.lock",
     "/Cargo.toml",
     "/LICENSE",
