@@ -30,6 +30,7 @@ None.
 
 Policy records:
 
+- `DURABLE-NATIVE-SESSION-LIFECYCLE-LAW.md`
 - `LINUX-RELEASE-POLICY.md`
 
 ## Closing Rules
