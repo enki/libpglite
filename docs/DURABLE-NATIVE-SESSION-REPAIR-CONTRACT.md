@@ -52,7 +52,9 @@ Independent topology review: approved by the frozen lifecycle-law review in
 - Rejected owners: the dynamic loader, plugin C caller, tokio-postgres client,
   output drain, and host application each lack one or more private facts and
   would require a raw bridge or caller-chosen driver proof.
-- Decision: edit here; delete the stale callers and ABI inventory.
+- Decision: `edit here` applied to the landed private lifecycle repair only.
+  The ABI-v3 ownership decision is superseded by the arbitration resolution
+  below: move the complete session owner into `native/src/session.rs`.
 
 ## Semantic Abstraction Gate
 
@@ -96,9 +98,10 @@ Independent topology review: approved by the frozen lifecycle-law review in
 - Fallibility/commit: all process observation and first signaling happen before
   the retirement receipt; the receipt is minted only after exact reap, both
   EOFs, completion-channel close, and successful driver join.
-- Dependency/privacy: implementation stays inside the root crate's private
-  owner module and exposes no parts, callback, borrowed mint, or friend-crate
-  API.
+- Dependency/privacy: the landed lifecycle repair stays inside the root crate's
+  private owner module and exposes no parts, callback, borrowed mint, or
+  friend-crate API. The frozen ABI-v3 implementation moves that complete owner,
+  rather than projecting its private facts, as specified below.
 - Destruction: `Drop` can only submit custody to the supervisor; it has no
   retirement-success constructor.
 - Linearity: `Option::take` at each guard boundary transfers custody exactly
@@ -112,28 +115,30 @@ Independent topology review: approved by the frozen lifecycle-law review in
 
 ## ABI Cut
 
-The only future release path admitted by contract is ABI v3. The source tree
-currently packages its single symbol inventory but does not link or publish a
-worker or ABI artifact: signatures, typed envelopes, allocation custody, and
-worker transport remain unadmitted until the ABI arbitration is frozen. ABI v2
-raw buffer/status ownership and its shutdown/destroy/output-drain symbol family
-are deleted rather than retained behind errors or aliases. Future Wasm
-compatibility means only that a future isolated worker may implement this same
-private algebra after providing its own hostile evidence; this repair adds no
-Wasm code or backend-selection surface.
+The only future release path admitted by contract is ABI v3. The signature,
+typed envelope, allocation custody, and worker transport are now frozen by
+`abi/libpglite-plugin-v3.h` and the arbitration resolution below. The current
+source tree still does not implement, link, or publish the shared library or
+worker: implementation remains unadmitted until the recorded owner move and
+acceptance gates are complete. ABI v2 raw buffer/status ownership and its
+shutdown/destroy/output-drain symbol family are deleted rather than retained
+behind errors or aliases. Future Wasm compatibility means only that a future
+isolated worker may implement this same private algebra after providing its own
+hostile evidence; this repair adds no Wasm code or backend-selection surface.
 
 ## Correction Delta Contract
 
 - Bucket: `POSITIVE`, complete native process-group/session containment and the
   stale shared-library release-surface hard cut. Worker executable linking and
-  the six-symbol ABI-v3 implementation remain unadmitted under the `NO-EDIT`
-  below.
+  the six-symbol ABI-v3 implementation remain unadmitted pending execution of
+  the frozen arbitration resolution below.
 - First source edit: make process-group absence, independently of leader reap,
   a required fact before `NativeRetiredSession` or
   `NativeChildContainment` can be constructed.
-- Owner boundary: implemented custody ends at `NativeSessionOwner` and
-  `NativeSessionSupervisor`; `libpglite-native-worker` and ABI linking remain
-  unadmitted until the frozen signature/transport contract exists.
+- Owner boundary: landed custody ends at `NativeSessionOwner` and
+  `NativeSessionSupervisor`. The next implementation bucket moves that complete
+  custody into `native/src/session.rs`; `libpglite-native-worker` and ABI
+  linking remain unadmitted until the move and its executable gates pass.
 - Selected input: the exact `NativeProcessCustody`, including its child handle,
   dedicated process-group identity, output driver, pipes, and retry control.
 - Output product/state: `Retired` only after leader reap plus process-group
@@ -155,26 +160,250 @@ Wasm code or backend-selection surface.
   `libpglite-plugin-native`, `test-plugin-build-rs.py`, bare `read_to_end`, and
   package archives missing `abi/plugin-v3.symbols`.
 
-NO-EDIT:
-- Target: frozen ABI-v3 lifecycle algebra + concrete C ABI signatures -> six
-  production worker exports.
-- Attempted/rejected first source edit: add guessed pointer/status/envelope
-  signatures for `libpglite_plugin_abi_version`,
-  `libpglite_plugin_session_start`, `libpglite_plugin_session_execute`,
-  `libpglite_plugin_session_retire`, `libpglite_plugin_session_cancel`, and
-  `libpglite_plugin_session_disposition_release` in `native/src/lib.rs`.
-- Required first source edit: add the independently frozen ABI-v3 signature,
-  typed envelope, allocation-custody, and worker-transport contract to the ABI
-  owner document, then implement those exact definitions at the worker owner.
-- Resolver row, if Required first source edit is not same-row: ABI-v3
-  arbitration owned by the coordinating parent.
-- Blocking symbol/fact: `abi/plugin-v3.symbols` names exports but defines no
-  parameter types, return types, opaque-handle transitions, envelope layout,
-  or protocol transport.
-- Why alternate actions are RAW, cyclic, or do not produce B: inventing a
-  pointer/buffer/status signature would recreate the forbidden raw ABI;
-  exporting no-op symbols or a global singleton would not produce the frozen
-  affine session transition.
+## ABI-v3 Arbitration Resolution
+
+Status: frozen contract; runtime implementation and release admission remain
+pending.
+
+Provenance:
+
+- Oracle completed as response
+  `resp_0bf2c2369a8b0b7c006a624e904128819982013f330bdad8ea` in session
+  `libpglite-abi-v3-arbitratio`.
+- Fable completed its substantive review as agent `125f0eb6`, session
+  `125f0eb6-d990-4201-8595-8919a7a89484`; its final plan-file write alone was
+  denied by the read-only review lane.
+- Arbitration decision: adopt the Oracle supervised-session topology and reject
+  the Fable in-worker engine ABI.
+
+### Resolved Edit Gate
+
+- Target: frozen ABI-v3 lifecycle algebra + exact C ABI + exact worker protocol
+  -> one supervised native session release product.
+- Previous attempted/rejected first source edit: guessed pointer/status/envelope
+  exports in `native/src/lib.rs`.
+- Resolution product: `abi/libpglite-plugin-v3.h` is the canonical ABI-v3 C
+  header; this section freezes its ownership, transport, and acceptance laws.
+- Decision: `move ownership`.
+- First runtime source edit after this contract freeze: move the complete
+  process-session custody and durable supervisor from `src/native_session.rs`
+  into new `native/src/session.rs`, while replacing the root module with the
+  affine link-time ABI client in the same owner-move bucket.
+- Current admission: no ABI export, shared-library crate type, worker binary,
+  link path, package surface, or release claim is admitted by this document-only
+  freeze.
+
+### Same-Owner Decision
+
+- Target: ABI request + exact process/transport custody -> typed disposition.
+- Facts: requests and opaque handle identity enter at the C boundary; child,
+  process-group, request/response pipes, stderr driver, liveness pipe, deadline,
+  quarantine, and retirement evidence belong to one supervised session.
+- Proposed owner: the shared library's private `native/src/session.rs`, because
+  it can consume every fact and return one finite disposition without exposing
+  pid, group, fd, driver, or quarantine parts.
+- Access proof: ownership moves with the complete private session/supervisor
+  implementation. The root crate calls only the six link-time symbols, and the
+  worker receives only fixed inherited fds and bounded frames.
+- Rejected owners: a root facade plus a sibling engine library would require two
+  lifecycle owners; an engine-exporting library would let any linker bypass the
+  process supervisor; the worker alone cannot prove host-side reap, group
+  absence, pipe EOF, or driver join.
+- Decision: `move ownership` into `native/src/session.rs`.
+
+### Frozen Product Topology
+
+- The shared library exports exactly the six names in
+  `abi/plugin-v3.symbols`. It owns worker resolution and spawn, the dedicated
+  process group, binary transport, cancellation, quarantine, and the only
+  operation that may mint the complete `RETIRED` proof.
+- Root `src/native_session.rs` becomes an affine link-time ABI client. It does
+  not dynamically load symbols or reconstruct session authority from raw
+  process facts.
+- `libpglite-native-worker` owns `NativeWorkerEngine` and the linked PostgreSQL
+  backend. It exports none of the six `libpglite_plugin_*` symbols.
+- PostgreSQL backend objects and backend symbols belong to the worker, not the
+  shared library. The package co-locates the library, worker, Postgres prefix,
+  ABI header, and symbol inventory.
+
+This topology is the highest concrete semantic unit: one supervised native
+PGlite process-session generation. A worker-engine ABI is too low because its
+`RETIRED` result cannot prove process-group absence, leader reap, pipe EOF, or
+driver join.
+
+### Frozen C ABI
+
+ABI v3 supports the selected 64-bit little-endian Unix release targets. Every
+field has fixed width; there is no `size_t`, C enum field, bool, callback,
+string, JSON value, descriptor, function table, or dynamically looked-up
+symbol in the ABI. `abi/libpglite-plugin-v3.h` is canonical. The prototypes are:
+
+```c
+uint32_t libpglite_plugin_abi_version(void);
+
+LibpglitePluginSessionDisposition libpglite_plugin_session_start(
+    const LibpglitePluginSessionStartRequest *request);
+
+LibpglitePluginSessionDisposition libpglite_plugin_session_execute(
+    LibpglitePluginSessionHandle **session_io,
+    const LibpglitePluginSessionExecuteRequest *request);
+
+LibpglitePluginSessionDisposition libpglite_plugin_session_retire(
+    LibpglitePluginSessionHandle **session_io,
+    const LibpglitePluginSessionTerminalRequest *request);
+
+LibpglitePluginSessionDisposition libpglite_plugin_session_cancel(
+    LibpglitePluginSessionHandle **session_io,
+    const LibpglitePluginSessionTerminalRequest *request);
+
+void libpglite_plugin_session_disposition_release(
+    LibpglitePluginSessionDisposition *disposition);
+```
+
+The frozen LP64 layouts are:
+
+| Type | Size | Alignment |
+|---|---:|---:|
+| `LibpglitePluginSessionStartRequest` | 48 | 8 |
+| `LibpglitePluginSessionExecuteRequest` | 64 | 8 |
+| `LibpglitePluginSessionTerminalRequest` | 48 | 8 |
+| `LibpglitePluginSessionDisposition` | 96 | 8 |
+
+The plugin assigns each nonzero generation; callers never mint generations.
+Generation zero is reserved and wraparound cannot reuse it. Every admitted call
+has a nonzero correlation strictly greater than the last correlation admitted
+for that generation. The plugin validates pointer identity in its live registry
+before dereferencing the opaque handle.
+
+`session_start` borrows `data_dir_fd` for the call, validates and duplicates it,
+spawns the exact packaged worker, and returns the sole handle and plugin-minted
+generation. The fd is selected input, not a path or configuration projection.
+Every request deadline is a nonzero absolute `CLOCK_MONOTONIC` nanosecond value.
+
+`session_execute` exclusively mutably borrows `*session_io`. `EXECUTED` and
+pre-selection `REFUSED` leave the slot unchanged; `INDETERMINATE` revokes it and
+writes `NULL`. Retire and cancel are consuming: `RETAINING` preserves the exact
+pointer and generation, while `RETIRED` and `INDETERMINATE` write `NULL`.
+
+The disposition is returned by value. Only `EXECUTED` may carry up to 16 MiB of
+authored PostgreSQL bytes. PostgreSQL ErrorResponse bytes remain authored cargo,
+not runtime faults. The opaque release token is checked in a plugin-owned
+registry: a `NULL` disposition and unknown, previously released, or zero tokens
+are no-ops; releasing a copied disposition frees known custody at most once. A
+token is never dereferenced or freed based on caller contents. Release zeroes
+the caller's 96-byte disposition and never releases a live session.
+
+### Frozen Worker Protocol
+
+Every stdin/stdout frame has one 64-byte little-endian header:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 8 | magic bytes `LPG3WRK\0` |
+| 8 | 2 | protocol version, exactly `3` |
+| 10 | 2 | header size, exactly `64` |
+| 12 | 2 | operation |
+| 14 | 2 | flags |
+| 16 | 4 | body length, at most `16777216` |
+| 20 | 2 | disposition kind; zero in requests |
+| 22 | 2 | fault domain; zero in requests |
+| 24 | 4 | fault code; zero in requests |
+| 28 | 4 | reserved, zero |
+| 32 | 8 | generation |
+| 40 | 8 | correlation |
+| 48 | 8 | absolute `CLOCK_MONOTONIC` deadline in nanoseconds |
+| 56 | 8 | reserved, zero |
+
+Operations are `1 = OPEN`, `2 = EXECUTE`, and `3 = RETIRE`. Flags are
+`0x0001 = RESPONSE` and `0x0002 = TERMINAL`; every other bit is zero. There is
+no Cancel frame. Cancellation belongs to the supervisor and uses process-group
+termination so it remains effective when the worker is deadlocked, malformed,
+or no longer reading stdin.
+
+Worker fd `0` is the request stream, fd `1` the response stream, fd `2` bounded
+diagnostics, fd `3` the duplicated data-directory fd, and fd `4` the
+parent-liveness read end. The shared-library owner retains the liveness write
+end in exact custody.
+
+`OPEN` admits the plugin-minted generation. `EXECUTE` carries exactly one opaque
+PostgreSQL protocol byte sequence. The first successful execute must contain an
+authentic PostgreSQL StartupMessage; only the worker-engine layer parses it for
+the user and database needed by `NativeWorkerEngine`. No host id, path, user,
+database, environment map, Postgres-prefix injection, JSON, or configuration DTO
+appears in the ABI or worker framing. `RETIRE` requests and responses have no
+body.
+
+A worker `RETIRED` response proves only engine retirement. The shared-library
+owner may return the C `RETIRED` disposition only after proving all bits in
+`LIBPGLITE_PLUGIN_RETIRED_PROOF_REQUIRED`: leader reap, process-group absence,
+request-pipe closure, response EOF, stderr EOF, stderr-driver join, and no
+trailing or partial frame data. Any post-commit uncertainty returns
+`INDETERMINATE` after complete custody enters durable quarantine.
+
+### Rejected Fable Contract
+
+The following shapes are explicitly rejected and cannot be revived as ABI-v3
+implementation details:
+
+- exporting the six symbols as an in-worker `NativeWorkerEngine` ABI;
+- a caller-minted generation;
+- `deadline_ms` without a frozen clock epoch;
+- string/path/environment/config DTOs or Postgres-prefix injection on Start;
+- a worker Cancel frame;
+- a 64 MiB payload cap;
+- aborting the process for an unknown or foreign release token; and
+- treating worker engine retirement as complete supervised retirement.
+
+These shapes either expose a lower owner, carry forgeable RAW configuration or
+lineage, prevent cancellation during a deadlock, widen bounded allocation, or
+lose the final process/transport proof.
+
+### First Implementation Sequence
+
+1. This contract-freeze commit adds the canonical header and resolves the old
+   NO-EDIT. It adds no runtime admission.
+2. Move the complete custody/supervisor owner from `src/native_session.rs` into
+   `native/src/session.rs`; replace the root module with the affine link-time
+   ABI client in the same owner-move bucket.
+3. Add the private 64-byte worker protocol and real worker binary, move the
+   engine behind it, and link PostgreSQL backend objects only into that worker.
+4. Implement the six shared-library exports over `native/src/session.rs`; no
+   seventh export and no backend symbol belongs to the library.
+5. Add exact bundle resolution and package co-location, then update build,
+   release, doctor, and preflight surfaces only after the owner transition is
+   executable.
+
+Compiler fallout is the implementation map. Stale callers, fixtures, package
+scripts, and observations are not patched before the owner move.
+
+### Acceptance Gates
+
+- C11 and C++ header compilation plus Rust `repr(C)` size, alignment, offset,
+  discriminant, and negative-construction tests.
+- Shared-library defined exports exactly equal `abi/plugin-v3.symbols`; the
+  worker defines none of those symbols and exposes the required backend symbols.
+- Start/execute/retire/cancel tests cover exact pointer preservation,
+  plugin-generated lineage, correlation replay, concurrency, deadline commit
+  points, panic containment, Indeterminate nulling, and durable quarantine.
+- Worker tests cover malformed, oversize, truncated, stale-generation, and
+  replayed-correlation frames, stdout purity, response echo, parent-liveness
+  EOF, and host-crash process-group containment.
+- Release tests cover null, copied, double, zero, unknown, and foreign tokens
+  without abort or double free.
+- Retirement tests prove group absence independently of leader reap and require
+  request closure, response/stderr EOF, channel/driver terminality, and no
+  trailing frame before `RETIRED`.
+- Package gates require a co-located library, executable worker, Postgres
+  prefix, `abi/plugin-v3.symbols`, this header, ABI version `3`, checksums,
+  relocatable paths, canonical/symlink/Cargo-deps resolution, and package doctor
+  self-tests.
+- Production preflight must pass workspace tests, exact layout/symbol/search
+  gates, real linked lifecycle and host-crash tests, packaging, and strict
+  doctor validation before the release path becomes admitted.
+
+Changing a prototype, field, layout, discriminant, frame offset, operation,
+payload cap, owner, or terminal rule is an ABI-v4 proposal, not an ABI-v3
+implementation choice.
 
 ## Bounded Output Delta
 
