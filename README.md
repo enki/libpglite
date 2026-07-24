@@ -1,38 +1,44 @@
 # libpglite
 
-Rust ownership boundary for supervised native PGlite sessions.
+Rust ownership boundary for an externally supervised native PGlite session.
 
-This repository owns the native child-process lifecycle, its durable supervisor,
-and the ABI v3 contract. It does not expose process ids, drivers, output handles,
-Postgres internals, generated wasm2c symbols, or lifecycle authority as public
-parts.
+## Current Law
 
-## Status
+Native PGlite is Linux-only and is not an in-process adapter. Its eventual
+session owner is a systemd-owned durable broker plus one never-reused transient
+service for each generation. The worker and all descendants remain in one
+non-migratable unified cgroup-v2 subtree. Direct-worker identity uses a pidfd;
+terminal absence requires `cgroup.kill` followed by the exact subtree's
+`cgroup.events` reporting `populated 0`. A durable per-data-directory generation
+ledger prevents reuse and preserves quarantine across broker or host restart.
 
-The durable-session redesign hard-cuts the former ABI v2 dynamic-runtime shape.
-`ActiveNativePgliteProcessSession` is a private affine owner product. Its only
-terminal operation consumes the session into `Retired`, returns the exact same
-session as `Retaining`, or transfers exact custody to the supervisor as
-`Indeterminate`.
+The frozen execution boundary is:
 
-## Intended Use
+```text
+ActiveNativeSession::execute_once(self, NativeSelectedWork, deadline)
+    -> NativeExecutionFuture
+    -> Completed | Retaining | Indeterminate
+```
 
-The lifecycle owner remains private until the ABI v3 session admission boundary
-can return the complete opaque product. There is deliberately no ABI v2 loader,
-borrowed shutdown, blind destroy, detachable output drain, callback driver, or
-current Wasm implementation.
+Only `Completed` exposes bounded execution output. `Retaining` preserves the
+same session and selected work with proof that dispatch did not occur.
+`Indeterminate` transfers exact custody to the external supervisor and exposes
+no output or retry authority. Generation and sequence correspondence, typed
+transport, refusal, retry, cancellation, unwind, future/final drop, crash
+recovery, and shutdown are all part of that one closed transition.
 
-## Design Records
+Unsupported platforms or Linux environments without the required systemd,
+unified cgroup-v2, `cgroup.kill`, `cgroup.events`, pidfd, authenticated broker,
+and durable-ledger proofs fail before selected work. There is no fallback and
+no compatibility path.
 
-- `docs/done/ADR-0001-RUST-FACADE-AND-DYNAMIC-PLUGIN.md`
-- `docs/done/ADR-0002-NATIVE-PGLITE-BUILD-LANE.md`
-- `docs/done/ADR-0003-POSTGRES-CLIENT-TRANSPORT.md`
-- `docs/done/ADR-0004-RUNTIME-READY-RELEASE-GATE.md`
-- `docs/done/ADR-0005-PGLITEC-NATIVE-PORTABILITY.md`
-- `docs/done/ADR-0006-NATIVE-BUILD-PLATFORM-FLOOR.md`
-- `docs/done/ADR-0007-NATIVE-INITDB-AND-PREFIX-ARTIFACT.md`
-- `docs/done/ADR-0008-NATIVE-EXTENSION-PARITY.md`
-- `docs/done/ADR-0009-NATIVE-DEPENDENCY-PREFIX.md`
-- `docs/done/ADR-0010-NATIVE-BACKEND-SYMBOL-CONTRACT.md`
-- `docs/done/ADR-0011-NATIVE-RUNTIME-LIFECYCLE.md`
-- `docs/done/ADR-0012-NATIVE-DIAGNOSTIC-MANIFESTS.md`
+The current `PgliteConfig`, string-carrying `PgliteError`, public output
+ledger/drain DTOs, private `src/native_session.rs` process supervisor,
+host-process `NativeWorkerEngine` and global permits, and current plugin ABI
+symbols are legacy source awaiting deletion. They are not integration
+authority. Historical ADRs record superseded designs only.
+
+The complete frozen implementation and hostile-test law is in
+[`docs/DURABLE-NATIVE-SESSION-REPAIR-CONTRACT.md`](docs/DURABLE-NATIVE-SESSION-REPAIR-CONTRACT.md).
+
+No conforming native session implementation exists yet.
