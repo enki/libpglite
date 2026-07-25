@@ -1,0 +1,26 @@
+[Unit]
+Description=Durable libpglite native session broker
+After=local-fs.target
+Before=shutdown.target
+
+[Service]
+Type=notify
+ExecStart=/usr/libexec/libpglite-native-broker serve /run/libpglite-native/broker.sock /var/lib/libpglite-native/data
+Environment=LIBPGLITE_NATIVE_WORKER=/usr/libexec/libpglite-native-worker
+RuntimeDirectory=libpglite-native
+StateDirectory=libpglite-native
+UMask=0077
+Delegate=no
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectSystem=strict
+ReadWritePaths=/run/libpglite-native /var/lib/libpglite-native
+Restart=on-failure
+RestartSec=1s
+TimeoutStopSec=90s
+
+[Install]
+WantedBy=multi-user.target

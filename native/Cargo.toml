@@ -15,7 +15,7 @@ internal-adapter = []
 
 [dependencies]
 libc = "0.2"
-libpglite = { path = ".." }
+sha2 = "0.10"
 
 [dev-dependencies]
 static_assertions = "1"

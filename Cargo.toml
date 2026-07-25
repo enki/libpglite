@@ -1,37 +1,8 @@
-[package]
-name = "libpglite"
-version = "0.1.0"
-edition = "2024"
-description = "Rust ownership boundary for supervised native PGlite sessions"
-license = "Apache-2.0"
-repository = "https://github.com/enki/libpglite"
-homepage = "https://github.com/enki/libpglite"
-readme = "README.md"
-keywords = ["postgres", "pglite", "embedding", "process", "session"]
-categories = ["database"]
-include = [
-    "/abi/**",
-    "/Cargo.lock",
-    "/Cargo.toml",
-    "/LICENSE",
-    "/README.md",
-    "/src/**",
-    "/tests/**",
-]
-
 [workspace]
 members = ["native"]
 resolver = "2"
 
-[lib]
-path = "src/lib.rs"
-doctest = false
-
-[dependencies]
-libc = "0.2"
-serde = { version = "1", features = ["derive"] }
-thiserror = "2"
-
-[dev-dependencies]
-static_assertions = "1"
-tempfile = "3"
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
