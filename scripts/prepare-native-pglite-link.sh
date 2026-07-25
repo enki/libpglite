@@ -187,16 +187,28 @@ mkdir -p "$build_dir" "$object_dir"
 patch_fingerprint="$(cd "$repo_root" && git hash-object patches/postgres-pglite/*.patch | git hash-object --stdin)"
 patched_source_fingerprint="source_commit=$source_commit
 patch_fingerprint=$patch_fingerprint
-patch_applier=git-apply-check-ceiling-v2"
+patch_applier=git-apply-build-ceiling-v4"
 patched_source_fingerprint_file="$patched_source/.libpglite-patched-source-fingerprint"
+patched_source_needs_refresh=0
 if [[ ! -f "$patched_source_fingerprint_file" || "$(cat "$patched_source_fingerprint_file")" != "$patched_source_fingerprint" ]]; then
+  patched_source_needs_refresh=1
+else
+  for patch_file in "$repo_root"/patches/postgres-pglite/*.patch; do
+    [[ -e "$patch_file" ]] || continue
+    if ! GIT_CEILING_DIRECTORIES="$build_dir" git -C "$patched_source" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+      patched_source_needs_refresh=1
+      break
+    fi
+  done
+fi
+if [[ "$patched_source_needs_refresh" == "1" ]]; then
   rm -rf "$patched_source"
   mkdir -p "$patched_source"
   git -C "$source_dir" archive --format=tar HEAD | tar -xf - -C "$patched_source"
   for patch_file in "$repo_root"/patches/postgres-pglite/*.patch; do
     [[ -e "$patch_file" ]] || continue
-    GIT_CEILING_DIRECTORIES="$repo_root" git -C "$patched_source" apply --check "$patch_file"
-    GIT_CEILING_DIRECTORIES="$repo_root" git -C "$patched_source" apply "$patch_file"
+    GIT_CEILING_DIRECTORIES="$build_dir" git -C "$patched_source" apply --check "$patch_file"
+    GIT_CEILING_DIRECTORIES="$build_dir" git -C "$patched_source" apply "$patch_file"
   done
   printf '%s\n' "$patched_source_fingerprint" >"$patched_source_fingerprint_file"
 fi
@@ -688,7 +700,7 @@ native_extension_be_dlllibs=$native_extension_be_dlllibs"
   backend_objects=()
   while IFS= read -r object; do
     backend_objects+=("$object")
-  done < <(find "$postgres_build_dir/src/backend" -type f -name '*.o' | LC_ALL=C sort)
+  done < <(find "$postgres_build_dir/src/backend" -type f -name '*.o' ! -name 'main.o' | LC_ALL=C sort)
   if [[ "${#backend_objects[@]}" -eq 0 ]]; then
     echo "native Postgres backend build produced no object files" >&2
     exit 1

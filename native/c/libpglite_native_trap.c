@@ -22,6 +22,8 @@ extern int pgl_setPGliteActive(int newValue);
 extern void pgl_startPGlite(void);
 extern ssize_t pq_buffer_remaining_data(void);
 
+const char *progname = "libpglite-native-worker";
+
 static jmp_buf libpglite_native_exit_jmp;
 static int libpglite_native_exit_trap_active = 0;
 static int libpglite_native_postgres_preinitialized = 0;
