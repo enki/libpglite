@@ -2,6 +2,8 @@
 mod broker_ledger;
 #[path = "../seqpacket.rs"]
 mod seqpacket;
+#[path = "../supervisor_state.rs"]
+mod supervisor_state;
 #[path = "../wire.rs"]
 mod wire;
 
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 use broker_ledger::{DurableLedger, DurableState};
 use seqpacket::{SeqPacket, SeqPacketListener};
 use sha2::{Digest, Sha256};
+use supervisor_state::{CancellationDisposition, Correspondence, prove_terminal_absence};
 use wire::{Frame, Kind, decode_u64_pair, encode_u64_pair};
 
 const OUTPUT_SPOOL_LIMIT: usize = 16 * 1024 * 1024;
@@ -58,6 +61,7 @@ fn serve(socket_path: &Path, data_dir: &Path, worker_path: &Path) -> io::Result<
     let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()
         .to_owned();
+    recover_nonterminal_generation(data_dir, &boot_id)?;
     fs::create_dir_all(
         socket_path
             .parent()
@@ -114,6 +118,8 @@ fn handle_client(
     ledger.record.state = DurableState::Admitted;
     ledger.persist()?;
     client.send(&Frame::new(Kind::Admitted, Vec::new())?)?;
+    let mut correspondence =
+        Correspondence::new(ledger.record.generation, ledger.record.next_sequence);
 
     loop {
         let request = match client.recv(0) {
@@ -125,7 +131,13 @@ fn handle_client(
         };
         match request.kind {
             Kind::ExecuteStartup | Kind::ExecuteProtocol | Kind::ExecuteShutdown | Kind::Retry => {
-                execute(&client, &mut worker, &mut ledger, request)?;
+                execute(
+                    &client,
+                    &mut worker,
+                    &mut ledger,
+                    &mut correspondence,
+                    request,
+                )?;
             }
             Kind::Shutdown => {
                 contain_generation(&mut ledger, &worker)?;
@@ -145,22 +157,34 @@ fn execute(
     client: &SeqPacket,
     worker: &mut GenerationWorker,
     ledger: &mut DurableLedger,
+    correspondence: &mut Correspondence,
     request: Frame,
 ) -> io::Result<()> {
     if request.kind == Kind::Retry && ledger.record.state != DurableState::Reserved {
         send_fault(client, Kind::Indeterminate, 1)?;
         return Ok(());
     }
-    let digest = hex_digest(&request.payload);
+    let digest_bytes: [u8; 32] = Sha256::digest(&request.payload).into();
+    let digest = hex_bytes(&digest_bytes);
     let sequence = if request.kind == Kind::Retry {
         if digest != ledger.record.work_digest {
             send_fault(client, Kind::Indeterminate, 1)?;
             return Ok(());
         }
-        ledger.record.next_sequence
+        correspondence.retry(digest_bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "retry correspondence refused")
+        })?
     } else {
+        let model_sequence = correspondence
+            .reserve(digest_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "duplicate reservation"))?;
         match ledger.reserve(digest.clone()) {
-            Ok(sequence) => sequence,
+            Ok(sequence) if sequence == model_sequence => sequence,
+            Ok(_) => {
+                ledger.quarantine()?;
+                send_fault(client, Kind::Indeterminate, 1)?;
+                return Ok(());
+            }
             Err(error) => {
                 send_fault(client, Kind::Retaining, 5)?;
                 return Err(error);
@@ -179,6 +203,14 @@ fn execute(
         send_fault(client, Kind::Retaining, 2)?;
         return Err(error);
     }
+    correspondence
+        .commit_dispatch(ledger.record.generation, sequence)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dispatch correspondence refused",
+            )
+        })?;
     if let Err(error) = ledger.dispatch() {
         ledger.quarantine()?;
         send_fault(client, Kind::Indeterminate, 5)?;
@@ -205,11 +237,23 @@ fn execute(
             return Err(io::Error::last_os_error());
         }
         if fds[0].revents & libc::POLLIN != 0 {
-            return finish_worker_reply(client, worker, ledger, sequence, &digest);
+            return finish_worker_reply(
+                client,
+                worker,
+                ledger,
+                correspondence,
+                sequence,
+                digest_bytes,
+            );
         }
         if fds[1].revents & libc::POLLIN != 0 {
             match client.recv(libc::MSG_DONTWAIT) {
                 Ok(frame) if frame.kind == Kind::Cancel || frame.kind == Kind::Shutdown => {
+                    if correspondence.cancel() != CancellationDisposition::Indeterminate {
+                        ledger.quarantine()?;
+                        send_fault(client, Kind::Indeterminate, 1)?;
+                        return Ok(());
+                    }
                     ledger.quarantine()?;
                     contain_generation(ledger, worker)?;
                     send_fault(client, Kind::Indeterminate, 6)?;
@@ -224,13 +268,27 @@ fn execute(
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => {
                     let reply = worker.channel.recv(0)?;
-                    return commit_worker_reply(None, reply, ledger, sequence, &digest);
+                    return commit_worker_reply(
+                        None,
+                        reply,
+                        ledger,
+                        correspondence,
+                        sequence,
+                        digest_bytes,
+                    );
                 }
             }
         }
         if fds[1].revents & libc::POLLHUP != 0 {
             let reply = worker.channel.recv(0)?;
-            return commit_worker_reply(None, reply, ledger, sequence, &digest);
+            return commit_worker_reply(
+                None,
+                reply,
+                ledger,
+                correspondence,
+                sequence,
+                digest_bytes,
+            );
         }
     }
 }
@@ -239,25 +297,34 @@ fn finish_worker_reply(
     client: &SeqPacket,
     worker: &GenerationWorker,
     ledger: &mut DurableLedger,
+    correspondence: &mut Correspondence,
     sequence: u64,
-    digest: &str,
+    digest: [u8; 32],
 ) -> io::Result<()> {
     let reply = worker.channel.recv(0)?;
-    commit_worker_reply(Some(client), reply, ledger, sequence, digest)
+    commit_worker_reply(
+        Some(client),
+        reply,
+        ledger,
+        correspondence,
+        sequence,
+        digest,
+    )
 }
 
 fn commit_worker_reply(
     client: Option<&SeqPacket>,
     reply: Frame,
     ledger: &mut DurableLedger,
+    correspondence: &mut Correspondence,
     sequence: u64,
-    digest: &str,
+    digest: [u8; 32],
 ) -> io::Result<()> {
     let (generation, reply_sequence, tail) = decode_u64_pair(&reply.payload)?;
     if reply.kind != Kind::WorkerCompletion
         || generation != ledger.record.generation
         || reply_sequence != sequence
-        || digest != ledger.record.work_digest
+        || hex_bytes(&digest) != ledger.record.work_digest
     {
         ledger.quarantine()?;
         if let Some(client) = client {
@@ -272,10 +339,29 @@ fn commit_worker_reply(
         }
         return Ok(());
     }
+    if correspondence
+        .complete(
+            generation,
+            reply_sequence,
+            digest,
+            tail.len(),
+            OUTPUT_SPOOL_LIMIT,
+        )
+        .is_err()
+    {
+        ledger.quarantine()?;
+        if let Some(client) = client {
+            send_fault(client, Kind::Indeterminate, 1)?;
+        }
+        return Ok(());
+    }
     ledger.complete(tail.len())?;
     if let Some(client) = client {
         client.send(&Frame::new(Kind::Completed, tail.to_vec())?)?;
     }
+    correspondence
+        .release_output()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "completion released twice"))?;
     Ok(())
 }
 
@@ -375,10 +461,18 @@ fn contain_generation(ledger: &mut DurableLedger, worker: &GenerationWorker) -> 
     ledger.record.state = DurableState::Closing;
     ledger.persist()?;
     fs::write(worker.cgroup_path.join("cgroup.kill"), b"1\n")?;
+    await_terminal_absence(ledger, &worker.pidfd, &worker.cgroup_path)
+}
+
+fn await_terminal_absence(
+    ledger: &mut DurableLedger,
+    pidfd: &OwnedFd,
+    cgroup_path: &Path,
+) -> io::Result<()> {
     let deadline = Instant::now() + TERMINATION_TIMEOUT;
     loop {
         let mut pollfd = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&worker.pidfd),
+            fd: std::os::fd::AsRawFd::as_raw_fd(pidfd),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -395,8 +489,10 @@ fn contain_generation(ledger: &mut DurableLedger, worker: &GenerationWorker) -> 
         }
     }
     while Instant::now() < deadline {
-        let events = fs::read_to_string(worker.cgroup_path.join("cgroup.events"))?;
+        let events = fs::read_to_string(cgroup_path.join("cgroup.events"))?;
         if events.lines().any(|line| line == "populated 0") {
+            prove_terminal_absence(true, true)
+                .map_err(|_| io::Error::other("terminal absence proof rejected"))?;
             return ledger.terminal();
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -406,6 +502,51 @@ fn contain_generation(ledger: &mut DurableLedger, worker: &GenerationWorker) -> 
         io::ErrorKind::TimedOut,
         "cgroup populated zero not observed",
     ))
+}
+
+fn recover_nonterminal_generation(data_dir: &Path, current_boot_id: &str) -> io::Result<()> {
+    let Some(mut ledger) = DurableLedger::recover(data_dir)? else {
+        return Ok(());
+    };
+    if ledger.record.boot_id != current_boot_id {
+        ledger.quarantine()?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "recorded generation belongs to another boot",
+        ));
+    }
+    let unit = ledger.record.service_unit.clone();
+    let invocation = systemctl_property(&unit, "InvocationID")?;
+    let cgroup = systemctl_property(&unit, "ControlGroup")?;
+    if invocation != ledger.record.service_invocation || cgroup != ledger.record.cgroup {
+        ledger.quarantine()?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "systemd generation correspondence changed",
+        ));
+    }
+    let pid: i32 = systemctl_property(&unit, "MainPID")?
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid recovered MainPID"))?;
+    if pid != ledger.record.worker_pid || pid <= 0 {
+        ledger.quarantine()?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "direct worker identity changed",
+        ));
+    }
+    let pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int };
+    if pidfd_raw < 0 {
+        ledger.quarantine()?;
+        return Err(io::Error::last_os_error());
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd_raw) };
+    let cgroup_path = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+    require_cgroup_controls(&cgroup_path)?;
+    ledger.record.state = DurableState::Closing;
+    ledger.persist()?;
+    fs::write(cgroup_path.join("cgroup.kill"), b"1\n")?;
+    await_terminal_absence(&mut ledger, &pidfd, &cgroup_path)
 }
 
 fn fixture_probe(socket: &Path) -> io::Result<()> {
@@ -518,10 +659,6 @@ fn notify_ready() -> io::Result<()> {
 
 fn send_fault(socket: &SeqPacket, kind: Kind, code: u8) -> io::Result<()> {
     socket.send(&Frame::new(kind, vec![code])?)
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    hex_bytes(&Sha256::digest(bytes))
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
