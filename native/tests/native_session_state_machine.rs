@@ -22,8 +22,10 @@ fn execute_once_is_affine_and_output_exists_only_on_completed() {
         ActiveNativeSession::execute_once;
     assert_future_output::<NativeExecutionFuture>();
 
-    let _: fn(NativeCompletedExecution) -> libpglite_native::NativeExecutionOutput =
-        NativeCompletedExecution::into_output;
+    let _: fn(&NativeCompletedExecution) -> &libpglite_native::NativeExecutionOutput =
+        NativeCompletedExecution::output;
+    let _: fn(NativeCompletedExecution) -> ActiveNativeSession =
+        NativeCompletedExecution::continue_session;
 }
 
 #[test]

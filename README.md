@@ -32,13 +32,11 @@ unified cgroup-v2, `cgroup.kill`, `cgroup.events`, pidfd, authenticated broker,
 and durable-ledger proofs fail before selected work. There is no fallback and
 no compatibility path.
 
-The current `PgliteConfig`, string-carrying `PgliteError`, public output
-ledger/drain DTOs, private `src/native_session.rs` process supervisor,
-host-process `NativeWorkerEngine` and global permits, and current plugin ABI
-symbols are legacy source awaiting deletion. They are not integration
-authority. Historical ADRs record superseded designs only.
+The former facade DTOs, host-process supervisor, host-process globals, and
+plugin inventory have been deleted. Historical ADRs record superseded designs
+only.
 
 The complete frozen implementation and hostile-test law is in
 [`docs/DURABLE-NATIVE-SESSION-REPAIR-CONTRACT.md`](docs/DURABLE-NATIVE-SESSION-REPAIR-CONTRACT.md).
 
-No conforming native session implementation exists yet.
+The implementation lives in the internal `libpglite-native` workspace crate.
