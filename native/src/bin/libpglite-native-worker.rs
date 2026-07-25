@@ -168,11 +168,11 @@ mod runtime {
     use std::ptr;
     use std::sync::atomic::{AtomicPtr, Ordering};
 
-    use crate::wire::Kind;
+    use crate::wire::{HEADER_LEN, Kind, MAX_FRAME_LEN};
 
     const PGLITE_EXIT_ALIVE: i32 = 99;
     const POSTGRES_MAIN_LONGJMP: i32 = 100;
-    const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+    const OUTPUT_LIMIT: usize = MAX_FRAME_LEN - HEADER_LEN - 16;
 
     unsafe extern "C" {
         fn libpglite_native_pgl_start_pglite() -> i32;

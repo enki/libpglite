@@ -20,9 +20,9 @@ use broker_ledger::{DurableLedger, DurableState};
 use seqpacket::{SeqPacket, SeqPacketListener};
 use sha2::{Digest, Sha256};
 use supervisor_state::{CancellationDisposition, Correspondence, prove_terminal_absence};
-use wire::{Frame, Kind, decode_u64_pair, encode_u64_pair};
+use wire::{Frame, HEADER_LEN, Kind, MAX_FRAME_LEN, decode_u64_pair, encode_u64_pair};
 
-const OUTPUT_SPOOL_LIMIT: usize = 16 * 1024 * 1024;
+const OUTPUT_SPOOL_LIMIT: usize = MAX_FRAME_LEN - HEADER_LEN - 16;
 const TERMINATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn main() {
@@ -186,7 +186,8 @@ fn execute(
                 return Ok(());
             }
             Err(error) => {
-                send_fault(client, Kind::Retaining, 5)?;
+                ledger.quarantine()?;
+                send_fault(client, Kind::Indeterminate, 5)?;
                 return Err(error);
             }
         }
@@ -200,7 +201,9 @@ fn execute(
         encode_u64_pair(ledger.record.generation, sequence, &command_tail)?,
     )?;
     if let Err(error) = worker.channel.send(&command) {
-        send_fault(client, Kind::Retaining, 2)?;
+        ledger.quarantine()?;
+        send_fault(client, Kind::Indeterminate, 2)?;
+        contain_generation(ledger, worker)?;
         return Err(error);
     }
     correspondence
@@ -321,6 +324,14 @@ fn commit_worker_reply(
     digest: [u8; 32],
 ) -> io::Result<()> {
     let (generation, reply_sequence, tail) = decode_u64_pair(&reply.payload)?;
+    if reply.kind == Kind::WorkerRefusal {
+        ledger.quarantine()?;
+        if let Some(client) = client {
+            let code = tail.first().copied().unwrap_or(2);
+            send_fault(client, Kind::Indeterminate, code)?;
+        }
+        return Ok(());
+    }
     if reply.kind != Kind::WorkerCompletion
         || generation != ledger.record.generation
         || reply_sequence != sequence
