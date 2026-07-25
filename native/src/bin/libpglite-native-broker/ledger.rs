@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 const LEDGER_DIR: &str = ".libpglite-native";
 const LEDGER_FILE: &str = "ledger";
 const LOCK_FILE: &str = "lock";
+const SPOOL_FILE: &str = "output.spool";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DurableState {
@@ -188,6 +189,13 @@ impl DurableLedger {
                 "generation cannot reserve",
             ));
         }
+        if self.record.state == DurableState::Completed {
+            match fs::remove_file(self.directory.join(SPOOL_FILE)) {
+                Ok(()) => fsync_dir(&self.directory)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         self.record.state = DurableState::Reserved;
         self.record.work_digest = digest;
         self.record.spool_bytes = 0;
@@ -206,15 +214,28 @@ impl DurableLedger {
         self.persist()
     }
 
-    pub(crate) fn complete(&mut self, spool_bytes: usize) -> io::Result<()> {
+    pub(crate) fn complete(&mut self, output: &[u8]) -> io::Result<()> {
         if self.record.state != DurableState::Dispatched {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "sequence is not dispatched",
             ));
         }
+        let temporary = self
+            .directory
+            .join(format!("output.spool.tmp.{}", std::process::id()));
+        let mut spool = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        spool.write_all(output)?;
+        spool.sync_all()?;
+        fs::rename(&temporary, self.directory.join(SPOOL_FILE))?;
+        fsync_dir(&self.directory)?;
         self.record.state = DurableState::Completed;
-        self.record.spool_bytes = spool_bytes;
+        self.record.spool_bytes = output.len();
         self.record.next_sequence = self
             .record
             .next_sequence
@@ -329,3 +350,44 @@ fn set_private_mode(path: &Path) -> io::Result<()> {
 }
 
 use std::os::unix::fs::OpenOptionsExt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_data_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "libpglite-ledger-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn completion_spool_is_durable_before_completed_ledger_commit() {
+        let data_dir = temp_data_dir("spool");
+        fs::create_dir_all(&data_dir).unwrap();
+        {
+            let mut ledger = DurableLedger::admit(&data_dir, "boot".into(), "broker".into())
+                .expect("admit ledger");
+            ledger.record.state = DurableState::Admitted;
+            ledger.persist().unwrap();
+            ledger.reserve("digest".into()).unwrap();
+            ledger.dispatch().unwrap();
+            ledger.complete(b"bounded output").unwrap();
+
+            assert_eq!(
+                fs::read(data_dir.join(LEDGER_DIR).join(SPOOL_FILE)).unwrap(),
+                b"bounded output"
+            );
+            let persisted =
+                fs::read_to_string(data_dir.join(LEDGER_DIR).join(LEDGER_FILE)).unwrap();
+            assert!(persisted.contains("state=completed\n"));
+            assert!(persisted.contains("spool_bytes=14\n"));
+        }
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+}

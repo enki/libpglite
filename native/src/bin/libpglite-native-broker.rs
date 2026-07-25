@@ -366,7 +366,7 @@ fn commit_worker_reply(
         }
         return Ok(());
     }
-    ledger.complete(tail.len())?;
+    ledger.complete(tail)?;
     if let Some(client) = client {
         client.send(&Frame::new(Kind::Completed, tail.to_vec())?)?;
     }
