@@ -7,7 +7,6 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DOCS = REPO_ROOT / "docs"
 README = DOCS / "README.md"
-PREFLIGHT = REPO_ROOT / "scripts" / "preflight-native-session-release.sh"
 
 
 def status(path: pathlib.Path) -> str | None:
@@ -39,7 +38,6 @@ def has_bullet(text: str, heading: str) -> bool:
 def main() -> int:
     errors: list[str] = []
     readme = README.read_text()
-    preflight = PREFLIGHT.read_text()
 
     open_adrs = sorted(DOCS.glob("ADR-*.md"))
     done_adrs = sorted((DOCS / "done").glob("ADR-*.md"))
@@ -78,11 +76,6 @@ def main() -> int:
             errors.append(f"{rel} Closing Evidence has no concrete bullets")
         if has_section(text, "Remaining Closure Criteria"):
             errors.append(f"{rel} must not have Remaining Closure Criteria after it is done")
-
-    for path in sorted((REPO_ROOT / "scripts").glob("test-*.py")):
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        if f"python3 {rel}" not in preflight:
-            errors.append(f"{rel} is not wired into scripts/preflight-native-session-release.sh")
 
     if errors:
         for error in errors:

@@ -35,10 +35,9 @@ repo commands, not just described in text. The minimum evidence is:
 
 - implementation exists in the release path, not only in a local fixture
 - a focused regression test covers the behavior or failure mode
-- the current session preflight runs that test or an equivalent owner-level
-  check
-- the current source package carries the admitted ABI inventory
-- release verification rejects stale public runtime products
+- the current owner-level check runs that test or an equivalent proof
+- release verification rejects stale public runtime products and compatibility
+  inventories
 
 `scripts/audit-adr-closure.py` keeps the bookkeeping honest: root ADR files must
 be `Status: Open`, done ADR files must be `Status: Done` with a `Closing
@@ -68,8 +67,7 @@ What is now closed:
   longer present in the current release path.
 - ADR-0018 remains the historical bundled-plugin record. ABI v3 no longer admits
   its host-side dynamic-runtime construction surface.
-- `scripts/preflight-native-session-release.sh` now verifies the bounded
-  process-session owner, stale-surface deletion, retained regressions, and the
-  Cargo source package without claiming a worker/ABI binary exists.
+- The durable native-session owner is verified from the internal native crate;
+  the deleted facade preflight and ABI inventory are not current authority.
 - Adding new process documents is not required unless a new substrate weakness
   is found or the runtime contract is intentionally widened.

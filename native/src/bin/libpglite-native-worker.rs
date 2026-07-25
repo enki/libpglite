@@ -3,7 +3,9 @@ mod seqpacket;
 #[path = "../wire.rs"]
 mod wire;
 
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use seqpacket::SeqPacket;
@@ -36,7 +38,8 @@ fn run() -> io::Result<()> {
                 .to_string_lossy()
                 .parse()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid generation"))?;
-            let capability = decode_capability(&required(arguments.next(), "capability")?)?;
+            let capability_path = PathBuf::from(required(arguments.next(), "capability file")?);
+            let capability = read_capability(&capability_path)?;
             serve_generation(&socket, &data_dir, generation, capability)
         }
         _ => Err(io::Error::new(
@@ -66,24 +69,30 @@ fn serve_generation(
             return worker_refusal(&channel, generation, expected_sequence, 1);
         }
         let request_kind = Kind::try_from(u16::from_be_bytes([tail[0], tail[1]]))?;
-        if command_generation != generation
+        if !matches!(
+            request_kind,
+            Kind::ExecuteStartup | Kind::ExecuteProtocol | Kind::ExecuteShutdown
+        ) || command_generation != generation
             || sequence != expected_sequence
             || tail[2..34] != capability
         {
             return worker_refusal(&channel, generation, sequence, 1);
         }
-        let output = match engine.execute(request_kind, &tail[34..]) {
-            Ok(output) => output,
+        let result = capture_stdio(&channel, generation, sequence, || {
+            engine.execute(&channel, generation, sequence, request_kind, &tail[34..])
+        });
+        match result {
+            Ok(()) => {}
             Err(runtime::Fault::OutputLimitExceeded) => {
                 return worker_refusal(&channel, generation, sequence, 4);
             }
             Err(runtime::Fault::Runtime) => {
                 return worker_refusal(&channel, generation, sequence, 2);
             }
-        };
+        }
         channel.send(&Frame::new(
             Kind::WorkerCompletion,
-            encode_u64_pair(generation, sequence, &output)?,
+            encode_u64_pair(generation, sequence, &[])?,
         )?)?;
         expected_sequence = expected_sequence
             .checked_add(1)
@@ -94,11 +103,102 @@ fn serve_generation(
     }
 }
 
+fn send_worker_output(
+    channel: &SeqPacket,
+    generation: u64,
+    sequence: u64,
+    stream: u8,
+    bytes: &[u8],
+) -> io::Result<()> {
+    const CHUNK: usize = 64 * 1024;
+    for chunk in bytes.chunks(CHUNK) {
+        let mut tail = Vec::with_capacity(1 + chunk.len());
+        tail.push(stream);
+        tail.extend_from_slice(chunk);
+        channel.send(&Frame::new(
+            Kind::WorkerOutput,
+            encode_u64_pair(generation, sequence, &tail)?,
+        )?)?;
+    }
+    Ok(())
+}
+
+fn capture_stdio(
+    channel: &SeqPacket,
+    generation: u64,
+    sequence: u64,
+    operation: impl FnOnce() -> Result<(), runtime::Fault>,
+) -> Result<(), runtime::Fault> {
+    let saved_stdout = duplicate_fd(libc::STDOUT_FILENO).map_err(|_| runtime::Fault::Runtime)?;
+    let saved_stderr = duplicate_fd(libc::STDERR_FILENO).map_err(|_| runtime::Fault::Runtime)?;
+    let (stdout_read, stdout_write) = pipe().map_err(|_| runtime::Fault::Runtime)?;
+    let (stderr_read, stderr_write) = pipe().map_err(|_| runtime::Fault::Runtime)?;
+    if unsafe { libc::dup2(stdout_write.as_raw_fd(), libc::STDOUT_FILENO) } < 0
+        || unsafe { libc::dup2(stderr_write.as_raw_fd(), libc::STDERR_FILENO) } < 0
+    {
+        return Err(runtime::Fault::Runtime);
+    }
+    drop(stdout_write);
+    drop(stderr_write);
+    let stdout_channel = channel.try_clone().map_err(|_| runtime::Fault::Runtime)?;
+    let stderr_channel = channel.try_clone().map_err(|_| runtime::Fault::Runtime)?;
+    let stdout = std::thread::spawn(move || {
+        drain_stdio(stdout_read, stdout_channel, generation, sequence, 1)
+    });
+    let stderr = std::thread::spawn(move || {
+        drain_stdio(stderr_read, stderr_channel, generation, sequence, 2)
+    });
+
+    let result = operation();
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+        let _ = libc::dup2(saved_stdout.as_raw_fd(), libc::STDOUT_FILENO);
+        let _ = libc::dup2(saved_stderr.as_raw_fd(), libc::STDERR_FILENO);
+    }
+    drop(saved_stdout);
+    drop(saved_stderr);
+    stdout
+        .join()
+        .map_err(|_| runtime::Fault::Runtime)?
+        .map_err(|_| runtime::Fault::Runtime)?;
+    stderr
+        .join()
+        .map_err(|_| runtime::Fault::Runtime)?
+        .map_err(|_| runtime::Fault::Runtime)?;
+    result
+}
+
+fn drain_stdio(
+    fd: OwnedFd,
+    channel: SeqPacket,
+    generation: u64,
+    sequence: u64,
+    stream: u8,
+) -> io::Result<()> {
+    let mut file = File::from(fd);
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        send_worker_output(&channel, generation, sequence, stream, &buffer[..read])?;
+    }
+}
+
 fn worker_refusal(channel: &SeqPacket, generation: u64, sequence: u64, code: u8) -> io::Result<()> {
     channel.send(&Frame::new(
         Kind::WorkerRefusal,
         encode_u64_pair(generation, sequence, &[code])?,
     )?)
+}
+
+fn read_capability(path: &Path) -> io::Result<[u8; 32]> {
+    let bytes = fs::read(path)?;
+    let _ = fs::remove_file(path);
+    bytes
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid capability file"))
 }
 
 fn required(
@@ -108,22 +208,22 @@ fn required(
     value.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, name))
 }
 
-fn decode_capability(value: &std::ffi::OsStr) -> io::Result<[u8; 32]> {
-    let value = value
-        .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "capability is not UTF-8"))?;
-    if value.len() != 64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "capability length",
-        ));
+fn duplicate_fd(fd: libc::c_int) -> io::Result<OwnedFd> {
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
     }
-    let mut capability = [0_u8; 32];
-    for (index, output) in capability.iter_mut().enumerate() {
-        *output = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "capability encoding"))?;
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+}
+
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(capability)
+    Ok((unsafe { OwnedFd::from_raw_fd(fds[0]) }, unsafe {
+        OwnedFd::from_raw_fd(fds[1])
+    }))
 }
 
 #[cfg(not(libpglite_native_link_pglite))]
@@ -131,6 +231,7 @@ mod runtime {
     use std::io;
     use std::path::Path;
 
+    use crate::seqpacket::SeqPacket;
     use crate::wire::Kind;
 
     pub(super) fn available() -> bool {
@@ -153,7 +254,14 @@ mod runtime {
             ))
         }
 
-        pub(super) fn execute(&mut self, _kind: Kind, _payload: &[u8]) -> Result<Vec<u8>, Fault> {
+        pub(super) fn execute(
+            &mut self,
+            _channel: &SeqPacket,
+            _generation: u64,
+            _sequence: u64,
+            _kind: Kind,
+            _payload: &[u8],
+        ) -> Result<(), Fault> {
             Err(Fault::Runtime)
         }
     }
@@ -168,11 +276,11 @@ mod runtime {
     use std::ptr;
     use std::sync::atomic::{AtomicPtr, Ordering};
 
-    use crate::wire::{HEADER_LEN, Kind, MAX_FRAME_LEN};
+    use crate::seqpacket::SeqPacket;
+    use crate::wire::Kind;
 
     const PGLITE_EXIT_ALIVE: i32 = 99;
     const POSTGRES_MAIN_LONGJMP: i32 = 100;
-    const OUTPUT_LIMIT: usize = MAX_FRAME_LEN - HEADER_LEN - 16;
 
     unsafe extern "C" {
         fn libpglite_native_pgl_start_pglite() -> i32;
@@ -206,11 +314,17 @@ mod runtime {
         OutputLimitExceeded,
     }
 
+    struct OutputSink {
+        channel: SeqPacket,
+        generation: u64,
+        sequence: u64,
+        failed: bool,
+    }
+
     struct Transport {
         input: Vec<u8>,
         offset: usize,
-        output: Vec<u8>,
-        overflow: bool,
+        sink: Option<OutputSink>,
     }
 
     static ACTIVE: AtomicPtr<Transport> = AtomicPtr::new(ptr::null_mut());
@@ -230,8 +344,7 @@ mod runtime {
                 transport: Box::new(Transport {
                     input: Vec::new(),
                     offset: 0,
-                    output: Vec::new(),
-                    overflow: false,
+                    sink: None,
                 }),
                 data_dir: data_dir.to_owned(),
             };
@@ -279,12 +392,23 @@ mod runtime {
             Ok(engine)
         }
 
-        pub(super) fn execute(&mut self, kind: Kind, payload: &[u8]) -> Result<Vec<u8>, Fault> {
+        pub(super) fn execute(
+            &mut self,
+            channel: &SeqPacket,
+            generation: u64,
+            sequence: u64,
+            kind: Kind,
+            payload: &[u8],
+        ) -> Result<(), Fault> {
             self.transport.input.clear();
             self.transport.input.extend_from_slice(payload);
             self.transport.offset = 0;
-            self.transport.output.clear();
-            self.transport.overflow = false;
+            self.transport.sink = Some(OutputSink {
+                channel: channel.try_clone().map_err(|_| Fault::Runtime)?,
+                generation,
+                sequence,
+                failed: false,
+            });
             match kind {
                 Kind::ExecuteStartup => {
                     check(unsafe { libpglite_native_process_startup_packet() })
@@ -318,10 +442,12 @@ mod runtime {
                 _ => return Err(Fault::Runtime),
             }
             check(unsafe { libpglite_native_pgl_pq_flush() }).map_err(|_| Fault::Runtime)?;
-            if self.transport.overflow {
-                return Err(Fault::OutputLimitExceeded);
+            let sink = self.transport.sink.take().ok_or(Fault::Runtime)?;
+            if sink.failed {
+                Err(Fault::OutputLimitExceeded)
+            } else {
+                Ok(())
             }
-            Ok(std::mem::take(&mut self.transport.output))
         }
     }
 
@@ -360,13 +486,16 @@ mod runtime {
             return 0;
         }
         let transport = unsafe { &mut *transport };
-        if transport.output.len().saturating_add(length) > OUTPUT_LIMIT {
-            transport.overflow = true;
+        let Some(sink) = transport.sink.as_mut() else {
+            return length as isize;
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.cast(), length) };
+        if crate::send_worker_output(&sink.channel, sink.generation, sink.sequence, 0, bytes)
+            .is_err()
+        {
+            sink.failed = true;
             return -1;
         }
-        transport
-            .output
-            .extend_from_slice(unsafe { std::slice::from_raw_parts(buffer.cast(), length) });
         length as isize
     }
 
