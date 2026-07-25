@@ -304,13 +304,6 @@ impl NativeIndeterminateExecution {
     pub fn fault(&self) -> NativeExecutionFault {
         self.fault
     }
-
-    pub fn recover(self, deadline: NativeDeadline) -> NativeRecoveryFuture {
-        NativeRecoveryFuture {
-            recovery: Some(self.recovery),
-            deadline,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -403,24 +396,6 @@ impl Future for NativeExecutionFuture {
                 Poll::Ready(indeterminate(NativeExecutionFault::ProtocolViolation))
             }
         }
-    }
-}
-
-#[derive(Debug)]
-pub struct NativeRecoveryFuture {
-    recovery: Option<NativeRecoveryCustody>,
-    deadline: NativeDeadline,
-}
-
-impl Future for NativeRecoveryFuture {
-    type Output = NativeIndeterminateExecution;
-
-    fn poll(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Self::Output> {
-        let _ = self.deadline.remaining();
-        Poll::Ready(NativeIndeterminateExecution {
-            fault: NativeExecutionFault::Quarantined,
-            recovery: self.recovery.take().unwrap_or(NativeRecoveryCustody),
-        })
     }
 }
 
