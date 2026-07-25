@@ -75,6 +75,31 @@ pub(crate) struct DurableLedger {
 }
 
 impl DurableLedger {
+    pub(crate) fn recover(data_dir: &Path) -> io::Result<Option<Self>> {
+        let directory = data_dir.join(LEDGER_DIR);
+        let record = match read_record(&directory.join(LEDGER_FILE))? {
+            Some(record) if record.state != DurableState::Terminal => record,
+            Some(_) | None => return Ok(None),
+        };
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(directory.join(LOCK_FILE))?;
+        let lock_rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if lock_rc != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "data directory ledger is busy",
+            ));
+        }
+        Ok(Some(Self {
+            directory,
+            _lock: lock,
+            record,
+        }))
+    }
+
     pub(crate) fn admit(
         data_dir: &Path,
         boot_id: String,

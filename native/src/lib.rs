@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod seqpacket;
+mod supervisor_state;
 mod wire;
 
 use std::future::Future;
@@ -499,5 +500,37 @@ mod tests {
             .expect_err("oversized protocol work is refused"),
             NativeWorkSelectionFault::WorkLimitExceeded
         );
+    }
+
+    #[test]
+    fn future_unwind_and_drop_leave_accepted_work_in_broker_custody() {
+        let (client, broker) = SeqPacket::pair().expect("create private broker channel");
+        let future = NativeExecutionFuture::waiting(
+            ActiveNativeSession { broker: client },
+            NativeDeadline::after(Duration::from_secs(1)),
+        );
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _accepted = future;
+            panic!("fixture unwind after broker acceptance");
+        }));
+
+        assert!(unwind.is_err());
+        let control = broker
+            .recv(0)
+            .expect("session drop requests broker shutdown");
+        assert_eq!(control.kind, Kind::Shutdown);
+        assert!(control.payload.is_empty());
+    }
+
+    #[test]
+    fn unsupported_platform_and_refused_linux_preflight_accept_no_selected_work() {
+        let _: fn(NativeDeadline) -> Result<ActiveNativeSession, NativeAdmissionFault> =
+            ActiveNativeSession::admit;
+        let admission = ActiveNativeSession::admit(NativeDeadline::after(Duration::from_millis(5)));
+        assert!(matches!(
+            admission,
+            Err(NativeAdmissionFault::UnsupportedPlatform | NativeAdmissionFault::BrokerUnavailable)
+        ));
     }
 }

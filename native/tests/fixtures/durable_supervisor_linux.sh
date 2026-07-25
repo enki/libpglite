@@ -8,7 +8,10 @@ data_dir=$3
 test -x "$broker"
 test -x "$worker"
 test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
-test -e /sys/fs/cgroup/cgroup.kill
+if ! test -e /sys/fs/cgroup/cgroup.kill; then
+  echo "SUPERVISOR_PREFLIGHT_REFUSED: /sys/fs/cgroup/cgroup.kill is absent" >&2
+  exit 77
+fi
 systemctl show --property=Version --value >/dev/null
 
 fixture_root=$(mktemp -d /tmp/libpglite-native-supervisor.XXXXXX)
