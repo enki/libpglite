@@ -74,15 +74,22 @@ impl NativeSelectedWork {
         Ok(Self { request })
     }
 
-    fn wire_kind_and_payload(&self, retry: bool) -> (Kind, &[u8]) {
-        if retry {
-            return (Kind::Retry, self.payload());
-        }
+    fn operation_kind(&self) -> Kind {
         match &self.request {
-            NativeWorkRequest::StartupPacket(payload) => (Kind::ExecuteStartup, payload),
-            NativeWorkRequest::ProtocolMessage(payload) => (Kind::ExecuteProtocol, payload),
-            NativeWorkRequest::Shutdown => (Kind::ExecuteShutdown, &[]),
+            NativeWorkRequest::StartupPacket(_) => Kind::ExecuteStartup,
+            NativeWorkRequest::ProtocolMessage(_) => Kind::ExecuteProtocol,
+            NativeWorkRequest::Shutdown => Kind::ExecuteShutdown,
         }
+    }
+
+    fn wire_kind_and_payload(&self, retry: bool) -> (Kind, Vec<u8>) {
+        if retry {
+            let mut payload = Vec::with_capacity(2 + self.payload().len());
+            payload.extend_from_slice(&(self.operation_kind() as u16).to_be_bytes());
+            payload.extend_from_slice(self.payload());
+            return (Kind::Retry, payload);
+        }
+        (self.operation_kind(), self.payload().to_vec())
     }
 
     fn payload(&self) -> &[u8] {
@@ -149,8 +156,7 @@ impl ActiveNativeSession {
             let (_, peer_uid, _) = broker
                 .peer_credentials()
                 .map_err(|_| NativeAdmissionFault::BrokerAuthenticationRefused)?;
-            let caller_uid = unsafe { libc::geteuid() };
-            if peer_uid != 0 && peer_uid != caller_uid {
+            if !broker_peer_is_authorized(peer_uid) {
                 return Err(NativeAdmissionFault::BrokerAuthenticationRefused);
             }
             broker
@@ -197,10 +203,13 @@ impl ActiveNativeSession {
             }
         };
         if self.broker.set_timeout(timeout).is_err() {
-            return indeterminate_future(NativeExecutionFault::BrokerDisconnected);
+            return indeterminate_future_with_session(
+                NativeExecutionFault::BrokerDisconnected,
+                self,
+            );
         }
         let (kind, payload) = work.wire_kind_and_payload(retry);
-        let frame = match Frame::new(kind, payload.to_vec()) {
+        let frame = match Frame::new(kind, payload) {
             Ok(frame) => frame,
             Err(_) => {
                 return NativeExecutionFuture::ready(NativeExecutionSettlement::Retaining(
@@ -214,28 +223,49 @@ impl ActiveNativeSession {
             }
         };
         if self.broker.send(&frame).is_err() {
-            return indeterminate_future(NativeExecutionFault::BrokerDisconnected);
+            return indeterminate_future_with_session(
+                NativeExecutionFault::BrokerDisconnected,
+                self,
+            );
         }
         let acknowledgement = match self.broker.recv(0) {
             Ok(frame) => frame,
-            Err(_) => return indeterminate_future(NativeExecutionFault::BrokerDisconnected),
+            Err(_) => {
+                return indeterminate_future_with_session(
+                    NativeExecutionFault::BrokerDisconnected,
+                    self,
+                );
+            }
         };
         match acknowledgement.kind {
             Kind::Accepted if acknowledgement.payload.is_empty() => {
                 NativeExecutionFuture::waiting(self, deadline)
             }
-            Kind::Retaining => NativeExecutionFuture::ready(NativeExecutionSettlement::Retaining(
-                NativeRetainingExecution {
-                    session: self,
-                    work,
-                    fault: decode_execution_fault(&acknowledgement.payload),
-                    broker_reserved: true,
-                },
-            )),
-            Kind::Indeterminate | Kind::Quarantine => {
-                indeterminate_future(decode_execution_fault(&acknowledgement.payload))
+            Kind::Retaining
+                if acknowledgement.payload.len() == 2 && acknowledgement.payload[1] <= 1 =>
+            {
+                NativeExecutionFuture::ready(NativeExecutionSettlement::Retaining(
+                    NativeRetainingExecution {
+                        session: self,
+                        work,
+                        fault: decode_execution_fault(&acknowledgement.payload),
+                        broker_reserved: acknowledgement.payload[1] == 1,
+                    },
+                ))
             }
-            _ => indeterminate_future(NativeExecutionFault::ProtocolViolation),
+            Kind::Indeterminate | Kind::Quarantine => indeterminate_future_with_session(
+                decode_execution_fault(&acknowledgement.payload),
+                self,
+            ),
+            _ => indeterminate_future_with_session(NativeExecutionFault::ProtocolViolation, self),
+        }
+    }
+
+    fn into_recovery_custody(self) -> NativeRecoveryCustody {
+        let session = std::mem::ManuallyDrop::new(self);
+        let broker = unsafe { std::ptr::read(&session.broker) };
+        NativeRecoveryCustody {
+            broker: Some(broker),
         }
     }
 }
@@ -304,10 +334,49 @@ impl NativeIndeterminateExecution {
     pub fn fault(&self) -> NativeExecutionFault {
         self.fault
     }
+
+    pub fn recover(self, deadline: NativeDeadline) -> NativeRecoveryFuture {
+        NativeRecoveryFuture::begin(self.recovery, deadline)
+    }
 }
 
 #[derive(Debug)]
-struct NativeRecoveryCustody;
+struct NativeRecoveryCustody {
+    broker: Option<SeqPacket>,
+}
+
+#[derive(Debug)]
+pub enum NativeRecoverySettlement {
+    Completed(NativeCompletedExecution),
+    Indeterminate(NativeIndeterminateExecution),
+}
+
+#[derive(Debug)]
+pub struct NativeRecoveryFuture {
+    settlement: Option<NativeRecoverySettlement>,
+}
+
+impl NativeRecoveryFuture {
+    fn begin(mut custody: NativeRecoveryCustody, deadline: NativeDeadline) -> Self {
+        let settlement = recover_custody(&mut custody, deadline);
+        Self {
+            settlement: Some(settlement),
+        }
+    }
+}
+
+impl Future for NativeRecoveryFuture {
+    type Output = NativeRecoverySettlement;
+
+    fn poll(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(self.settlement.take().unwrap_or_else(|| {
+            NativeRecoverySettlement::Indeterminate(NativeIndeterminateExecution {
+                fault: NativeExecutionFault::ProtocolViolation,
+                recovery: NativeRecoveryCustody { broker: None },
+            })
+        }))
+    }
+}
 
 #[derive(Debug)]
 pub enum NativeExecutionSettlement {
@@ -357,11 +426,17 @@ impl NativeExecutionFuture {
                     .send(&Frame::new(Kind::Cancel, Vec::new()).expect("empty cancel is bounded"))
                     .is_err()
                 {
-                    return indeterminate(NativeExecutionFault::BrokerDisconnected);
+                    return indeterminate_with_session(
+                        NativeExecutionFault::BrokerDisconnected,
+                        session,
+                    );
                 }
                 match session.broker.recv(0) {
                     Ok(frame) => settlement_from_frame(session, frame),
-                    Err(_) => indeterminate(NativeExecutionFault::BrokerDisconnected),
+                    Err(_) => indeterminate_with_session(
+                        NativeExecutionFault::BrokerDisconnected,
+                        session,
+                    ),
                 }
             }
             ExecutionFutureState::Finished => {
@@ -380,7 +455,10 @@ impl Future for NativeExecutionFuture {
             ExecutionFutureState::Ready(settlement) => Poll::Ready(settlement),
             ExecutionFutureState::Waiting { session, deadline } => {
                 if deadline.remaining().is_err() {
-                    return Poll::Ready(indeterminate(NativeExecutionFault::DeadlineExpired));
+                    return Poll::Ready(indeterminate_with_session(
+                        NativeExecutionFault::DeadlineExpired,
+                        session,
+                    ));
                 }
                 match session.broker.recv(libc::MSG_DONTWAIT) {
                     Ok(frame) => Poll::Ready(settlement_from_frame(session, frame)),
@@ -389,7 +467,10 @@ impl Future for NativeExecutionFuture {
                         context.waker().wake_by_ref();
                         Poll::Pending
                     }
-                    Err(_) => Poll::Ready(indeterminate(NativeExecutionFault::BrokerDisconnected)),
+                    Err(_) => Poll::Ready(indeterminate_with_session(
+                        NativeExecutionFault::BrokerDisconnected,
+                        session,
+                    )),
                 }
             }
             ExecutionFutureState::Finished => {
@@ -408,21 +489,152 @@ fn settlement_from_frame(session: ActiveNativeSession, frame: Frame) -> NativeEx
             },
         }),
         Kind::Indeterminate | Kind::Quarantine => {
-            indeterminate(decode_execution_fault(&frame.payload))
+            indeterminate_with_session(decode_execution_fault(&frame.payload), session)
         }
-        _ => indeterminate(NativeExecutionFault::ProtocolViolation),
+        _ => indeterminate_with_session(NativeExecutionFault::ProtocolViolation, session),
     }
 }
 
-fn indeterminate_future(fault: NativeExecutionFault) -> NativeExecutionFuture {
-    NativeExecutionFuture::ready(indeterminate(fault))
+fn indeterminate_future_with_session(
+    fault: NativeExecutionFault,
+    session: ActiveNativeSession,
+) -> NativeExecutionFuture {
+    NativeExecutionFuture::ready(indeterminate_with_session(fault, session))
+}
+
+fn indeterminate_with_session(
+    fault: NativeExecutionFault,
+    session: ActiveNativeSession,
+) -> NativeExecutionSettlement {
+    NativeExecutionSettlement::Indeterminate(NativeIndeterminateExecution {
+        fault,
+        recovery: session.into_recovery_custody(),
+    })
 }
 
 fn indeterminate(fault: NativeExecutionFault) -> NativeExecutionSettlement {
     NativeExecutionSettlement::Indeterminate(NativeIndeterminateExecution {
         fault,
-        recovery: NativeRecoveryCustody,
+        recovery: NativeRecoveryCustody { broker: None },
     })
+}
+
+fn recover_custody(
+    custody: &mut NativeRecoveryCustody,
+    deadline: NativeDeadline,
+) -> NativeRecoverySettlement {
+    recover_custody_at(custody, deadline, Path::new(SYSTEM_BROKER_SOCKET))
+}
+
+fn recover_custody_at(
+    custody: &mut NativeRecoveryCustody,
+    deadline: NativeDeadline,
+    broker_path: &Path,
+) -> NativeRecoverySettlement {
+    match deadline.remaining() {
+        Ok(_) => {}
+        Err(fault) => {
+            return NativeRecoverySettlement::Indeterminate(NativeIndeterminateExecution {
+                fault,
+                recovery: NativeRecoveryCustody {
+                    broker: custody.broker.take(),
+                },
+            });
+        }
+    }
+
+    if let Some(broker) = custody.broker.take()
+        && let Ok((broker, frame)) = recovery_exchange(broker, &deadline)
+    {
+        return recovery_settlement(broker, frame);
+    }
+
+    let broker = match connect_recovery_broker(broker_path, &deadline) {
+        Ok(broker) => broker,
+        Err(fault) => {
+            return NativeRecoverySettlement::Indeterminate(NativeIndeterminateExecution {
+                fault,
+                recovery: NativeRecoveryCustody { broker: None },
+            });
+        }
+    };
+    match recovery_exchange(broker, &deadline) {
+        Ok((broker, frame)) => recovery_settlement(broker, frame),
+        Err(fault) => NativeRecoverySettlement::Indeterminate(NativeIndeterminateExecution {
+            fault,
+            recovery: NativeRecoveryCustody { broker: None },
+        }),
+    }
+}
+
+fn connect_recovery_broker(
+    path: &Path,
+    deadline: &NativeDeadline,
+) -> Result<SeqPacket, NativeExecutionFault> {
+    let broker = SeqPacket::connect(path).map_err(|_| NativeExecutionFault::BrokerDisconnected)?;
+    authenticate_recovery_broker(&broker)?;
+    broker
+        .set_timeout(deadline.remaining()?)
+        .map_err(|_| NativeExecutionFault::BrokerDisconnected)?;
+    Ok(broker)
+}
+
+fn recovery_exchange(
+    broker: SeqPacket,
+    deadline: &NativeDeadline,
+) -> Result<(SeqPacket, Frame), NativeExecutionFault> {
+    broker
+        .set_timeout(deadline.remaining()?)
+        .map_err(|_| NativeExecutionFault::BrokerDisconnected)?;
+    authenticate_recovery_broker(&broker)?;
+    let request = Frame::new(Kind::Recover, Vec::new()).expect("empty recovery frame is bounded");
+    broker
+        .send(&request)
+        .map_err(|_| NativeExecutionFault::BrokerDisconnected)?;
+    let frame = broker
+        .recv(0)
+        .map_err(|_| NativeExecutionFault::BrokerDisconnected)?;
+    Ok((broker, frame))
+}
+
+fn authenticate_recovery_broker(broker: &SeqPacket) -> Result<(), NativeExecutionFault> {
+    let (_, peer_uid, _) = broker
+        .peer_credentials()
+        .map_err(|_| NativeExecutionFault::ProtocolViolation)?;
+    if broker_peer_is_authorized(peer_uid) {
+        Ok(())
+    } else {
+        Err(NativeExecutionFault::ProtocolViolation)
+    }
+}
+
+fn broker_peer_is_authorized(peer_uid: libc::uid_t) -> bool {
+    peer_uid == 0 || peer_uid == unsafe { libc::geteuid() }
+}
+
+fn recovery_settlement(broker: SeqPacket, frame: Frame) -> NativeRecoverySettlement {
+    match frame.kind {
+        Kind::Completed => NativeRecoverySettlement::Completed(NativeCompletedExecution {
+            session: ActiveNativeSession { broker },
+            output: NativeExecutionOutput {
+                bytes: frame.payload,
+            },
+        }),
+        Kind::Indeterminate | Kind::Quarantine => {
+            NativeRecoverySettlement::Indeterminate(NativeIndeterminateExecution {
+                fault: decode_execution_fault(&frame.payload),
+                recovery: NativeRecoveryCustody {
+                    broker: Some(broker),
+                },
+            })
+        }
+        _ => NativeRecoverySettlement::Indeterminate(NativeIndeterminateExecution {
+            fault: NativeExecutionFault::ProtocolViolation,
+            recovery: NativeRecoveryCustody {
+                broker: Some(broker),
+            },
+        }),
+    }
 }
 
 fn decode_admission_fault(payload: &[u8]) -> NativeAdmissionFault {
@@ -507,5 +719,58 @@ mod tests {
             admission,
             Err(NativeAdmissionFault::UnsupportedPlatform | NativeAdmissionFault::BrokerUnavailable)
         ));
+    }
+
+    #[test]
+    fn recovery_reauthenticates_and_reconnects_after_retained_channel_failure() {
+        let directory = std::env::temp_dir().join(format!(
+            "libpglite-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket_path = directory.join("broker.sock");
+        let listener = seqpacket::SeqPacketListener::bind(&socket_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let broker = listener.accept().unwrap();
+            let request = broker.recv(0).unwrap();
+            assert_eq!(request.kind, Kind::Recover);
+            assert!(request.payload.is_empty());
+            broker
+                .send(&Frame::new(Kind::Completed, b"recovered".to_vec()).unwrap())
+                .unwrap();
+        });
+        let (retained, failed_peer) = SeqPacket::pair().unwrap();
+        drop(failed_peer);
+        let mut custody = NativeRecoveryCustody {
+            broker: Some(retained),
+        };
+
+        let settlement = recover_custody_at(
+            &mut custody,
+            NativeDeadline::after(Duration::from_secs(2)),
+            &socket_path,
+        );
+        match settlement {
+            NativeRecoverySettlement::Completed(completed) => {
+                assert_eq!(completed.output().as_bytes(), b"recovered");
+            }
+            NativeRecoverySettlement::Indeterminate(_) => panic!("recovery stayed indeterminate"),
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn broker_authentication_accepts_only_root_or_the_calling_identity() {
+        let caller = unsafe { libc::geteuid() };
+        assert!(broker_peer_is_authorized(0));
+        assert!(broker_peer_is_authorized(caller));
+        let foreign = if caller == 1 { 2 } else { 1 };
+        assert!(!broker_peer_is_authorized(foreign));
     }
 }

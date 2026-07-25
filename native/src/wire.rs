@@ -26,6 +26,7 @@ pub(crate) enum Kind {
     WorkerCompletion = 16,
     WorkerRefusal = 17,
     Quarantine = 18,
+    WorkerOutput = 19,
 }
 
 impl TryFrom<u16> for Kind {
@@ -51,6 +52,7 @@ impl TryFrom<u16> for Kind {
             16 => Self::WorkerCompletion,
             17 => Self::WorkerRefusal,
             18 => Self::Quarantine,
+            19 => Self::WorkerOutput,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
