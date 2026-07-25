@@ -26,13 +26,17 @@ class PrepareNativePgliteLinkTests(unittest.TestCase):
 
     def test_downstream_patches_are_git_apply_checked(self):
         text = SCRIPT.read_text()
-        self.assertIn("patch_applier=git-apply-check-ceiling-v2", text)
+        self.assertIn("patch_applier=git-apply-build-ceiling-v4", text)
         self.assertIn(
-            'GIT_CEILING_DIRECTORIES="$repo_root" git -C "$patched_source" apply --check "$patch_file"',
+            'GIT_CEILING_DIRECTORIES="$build_dir" git -C "$patched_source" apply --reverse --check "$patch_file"',
             text,
         )
         self.assertIn(
-            'GIT_CEILING_DIRECTORIES="$repo_root" git -C "$patched_source" apply "$patch_file"',
+            'GIT_CEILING_DIRECTORIES="$build_dir" git -C "$patched_source" apply --check "$patch_file"',
+            text,
+        )
+        self.assertIn(
+            'GIT_CEILING_DIRECTORIES="$build_dir" git -C "$patched_source" apply "$patch_file"',
             text,
         )
         self.assertNotIn("require patch", text)
@@ -84,6 +88,11 @@ class PrepareNativePgliteLinkTests(unittest.TestCase):
         self.assertIn("! -name 'zic.o'", text)
         self.assertIn("! -name 'zdump.o'", text)
         self.assertIn('ar -crs "$timezone_archive" "${timezone_objects[@]}"', text)
+
+    def test_backend_archive_excludes_cli_entrypoint(self):
+        text = SCRIPT.read_text()
+        self.assertIn("-name '*.o' ! -name 'main.o'", text)
+        self.assertIn('ar -crs "$backend_archive" "${backend_objects[@]}"', text)
 
     def test_linux_uses_poll_latch_path_for_callback_socket(self):
         text = SCRIPT.read_text()
